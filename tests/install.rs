@@ -4,6 +4,8 @@
 //! compatibility checks), so they are safe to run offline. The download/verify paths are covered
 //! by the existing wiremock-backed tests in `downloader.rs`.
 
+#![cfg_attr(not(feature = "tokio"), allow(dead_code, unused_imports))]
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mdt::{MdtClient, MdtError, Mirror, ModLoader};
@@ -23,6 +25,7 @@ fn client(root: &std::path::Path) -> MdtClient {
         .unwrap()
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn install_modloader_fails_fast_when_version_json_is_missing() {
     let root = unique_dir("root");
@@ -39,6 +42,7 @@ async fn install_modloader_fails_fast_when_version_json_is_missing() {
     std::fs::remove_dir_all(&vanilla_dir).ok();
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn install_modloader_rejects_incompatible_loader_before_network() {
     let root = unique_dir("root");
@@ -58,6 +62,7 @@ async fn install_modloader_rejects_incompatible_loader_before_network() {
     std::fs::remove_dir_all(&vanilla_dir).ok();
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn uninstall_modloader_fails_fast_when_version_json_is_missing() {
     let root = unique_dir("root");

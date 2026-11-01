@@ -19,8 +19,14 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum MdtError {
     /// An HTTP request failed (DNS, TLS, status code, streaming, ...).
+    #[cfg(feature = "tokio")]
     #[error("network error: {0}")]
     NetworkError(#[from] reqwest::Error),
+
+    /// A synchronous (Ureq) HTTP request failed.
+    #[cfg(feature = "blocking")]
+    #[error("network error: {0}")]
+    UreqError(#[from] ureq::Error),
 
     /// A payload could not be deserialized as JSON.
     #[error("JSON parse error: {0}")]
@@ -39,6 +45,7 @@ pub enum MdtError {
     ZipError(#[from] zip::result::ZipError),
 
     /// A background `spawn_blocking` task panicked or was cancelled.
+    #[cfg(feature = "tokio")]
     #[error("background task failed: {0}")]
     TaskPanic(#[from] tokio::task::JoinError),
 

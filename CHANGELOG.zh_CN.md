@@ -1,9 +1,14 @@
 # 更新日志
 
-> [!TIP]
-> <font color=green>绿色标记</font>的版本号为**最新版本**，<font color=aqua>水色标记</font>的版本号为**自述文件推荐的主流版本**，<font color=red>红色标记</font>的版本为**已撤回**。
+## [0.6.9] | 阻塞模式与三种传输形态
 
-## <font color=green>[0.6.7]</font> | 网络、磁盘与镜像基础设施
+- **同步 `BlockingClient`**：开启 `blocking` 即可从普通 `std::thread` 调用同名 API，无需任何异步运行时。它用 `futures::executor::block_on` 驱动内核，并在编译期把 `tokio::fs` → `std::fs`、`tokio::time` → `std::thread`（内部 I/O shim）。
+
+- **三种传输形态**：`default = ["tokio"]` 保留 `tokio` + `reqwest`；`blocking` 用 `ureq`（新增 `UreqDownloader`）；不开任何 feature 则是纯引擎，没有默认下载器（自行注入 `Downloader`）。`blocking` 的运行时依赖树不含 `tokio` / `reqwest`。
+
+- **新错误**：`MdtError::UreqError`（阻塞传输）。
+
+## [0.6.7 & 0.6.8] | 网络、磁盘与镜像基础设施
 
 > [!NOTE]
 > `mdt-macros` 宏库已更新至 v0.4.2 版本。此次更新仅是为了反映相关配置文件的更名，API 未作修改，也不会影响现有项目。
@@ -16,7 +21,7 @@
 
 - **运行时镜像覆盖**：静态配置改名为 `providers.compile.toml`；通过 `providers.runtime.toml`（或环境变量 `MDT_RUNTIME_PROVIDERS`）可以在运行时覆盖 `Mirror::Custom` 的端点与重写规则，无需重新编译。
 
-## <font color=aqua>[0.6.6]</font> | 双加载器支持与就地命名
+## [0.6.6] | 双加载器支持与就地命名
 
 - **就地安装现在能正常启动了**。`copy_vanilla = false` 时，加载器 JSON 会顶替原版 JSON 的文件名（`1.16.5.json`），启动器就能识别出这是个模组加载器版本，而不是视而不见。纯净的原版 JSON 备份为 `1.16.5.json.mcvanila` 供卸载流程使用。`read_vanilla_version_id` 通过 `inheritsFrom` 解析基础版本，LiteLoader 的启动参数读取也优先用 `.mcvanila` 备份，所以改名后安装与卸载依然正常。
 
@@ -67,14 +72,14 @@
 
 0.5.1 已撤回：全局 30 秒*总*请求超时会在中途掐断大而健康的下载（client.jar、资源）。现在客户端改用 15 秒连接超时 + 30 秒*读*超时（每收到字节就重置），慢下载得以存活，而彻底卡死的镜像仍会超时。小的元数据抓取（清单、加载器 profile）保留 15 秒的单请求超时。
 
-## <font color=red>[0.5.1]</font> | 热修复补丁 1：很高兴告诉你，我们写了个 bug :D
+## [0.5.1] | 热修复补丁 1：很高兴告诉你，我们写了个 bug :D
 
 > [!CAUTION]
 > **该版本遭到撤回**。对于已有项目，继续使用该版本会导致不可预测的严重问题。对于新项目，你通常不能通过 Cargo 安装该版本。
 
 0.5.0 已撤回：修复加载器安装死锁，并加入韧性网络回退。
 
-## <font color=red>[0.5.0]</font> | 加载器（卸载）安装机制更新
+## [0.5.0] | 加载器（卸载）安装机制更新
 
 > [!CAUTION]
 > **该版本遭到撤回**。对于已有项目，继续使用该版本会导致不可预测的严重问题。对于新项目，你通常不能通过 Cargo 安装该版本。

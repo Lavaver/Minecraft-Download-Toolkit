@@ -1,9 +1,20 @@
 # Changelog
 
-> [!TIP]
-> <font color=green>Green</font> marks the **latest version**, <font color=aqua>aqua</font> marks the **mainstream version recommended by the README**, and <font color=red>red</font> marks **yanked** versions.
+## [0.6.9] | Blocking mode & three transport forms
 
-## <font color=green>[0.6.7]</font> | Network, disk & mirror infrastructure
+- **Synchronous `BlockingClient`** — turn on the `blocking` feature and call the same API from a
+  plain `std::thread`, no async runtime needed. It drives the core with `futures::executor::block_on`
+  and swaps `tokio::fs` → `std::fs`, `tokio::time` → `std::thread` at compile time via an internal
+  I/O shim.
+
+- **Three transport forms** — `default = ["tokio"]` keeps `tokio` + `reqwest`; `blocking` uses
+  `ureq` (a new `UreqDownloader`); with no features you get a bare engine with no default downloader,
+  so you inject your own `Downloader`. The `blocking` runtime dependency tree pulls in no `tokio` or
+  `reqwest`.
+
+- **New error** — `MdtError::UreqError` for the blocking transport.
+
+## [0.6.7 & 0.6.8] | Network, disk & mirror infrastructure
 
 > [!NOTE]
 > The `mdt-macros` macro library has been updated to v0.4.2. This update is solely to reflect the renaming of related configuration files; the API has not been modified and will not affect existing projects.
@@ -25,7 +36,7 @@
   `providers.runtime.toml` (or `MDT_RUNTIME_PROVIDERS`) can override `Mirror::Custom` endpoints and
   rewrite rules at runtime, no recompile needed.
 
-## <font color=aqua>[0.6.6]</font> | Dual-loader support & in-place naming
+## [0.6.6] | Dual-loader support & in-place naming
 
 - **In-place installs now launch** — with `copy_vanilla = false` the loader JSON takes over the
   vanilla JSON's filename (`1.16.5.json`), so the launcher sees a real mod-loader version instead
@@ -125,14 +136,14 @@ timeout (which resets as bytes arrive), so slow downloads survive while a stalle
 times out. Small metadata fetches (manifests, loader profiles) get a strict 15s per-request
 timeout.
 
-## <font color=red>[0.5.1]</font> | hotfix patch 1: We're happy to tell you that we've written a bug :D
+## [0.5.1] | hotfix patch 1: We're happy to tell you that we've written a bug :D
 
 > [!CAUTION]
 > **This version has been yanked.** For existing projects, continuing to use this version can cause unpredictable and serious problems. For new projects, you normally cannot install this version via Cargo.
 
 0.5.0 was yanked: Fix Modloader Installation Deadlock & Add Resilient Network Fallbacks
 
-## <font color=red>[0.5.0]</font> | Modloader (Un)Install Mechanism Update
+## [0.5.0] | Modloader (Un)Install Mechanism Update
 
 > [!CAUTION]
 > **This version has been yanked.** For existing projects, continuing to use this version can cause unpredictable and serious problems. For new projects, you normally cannot install this version via Cargo.

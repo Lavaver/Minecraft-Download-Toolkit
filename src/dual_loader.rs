@@ -204,16 +204,16 @@ fn is_sharing_violation(e: &std::io::Error) -> bool {
     cfg!(windows) && e.raw_os_error() == Some(32)
 }
 
-/// `tokio::fs::copy` with a bounded retry on transient Windows file locks (sharing violation).
+/// `fs::copy` with a bounded retry on transient Windows file locks (sharing violation).
 async fn copy_with_retry(src: &Path, dst: &Path) -> std::io::Result<u64> {
     let mut attempts = 0;
     loop {
-        return match tokio::fs::copy(src, dst).await {
+        return match crate::io::copy(src, dst).await {
             Ok(n) => Ok(n),
             Err(e) => {
                 if attempts < COPY_LOCK_RETRIES && is_sharing_violation(&e) {
                     attempts += 1;
-                    tokio::time::sleep(COPY_RETRY_BACKOFF).await;
+                    crate::io::sleep(COPY_RETRY_BACKOFF).await;
                     continue;
                 }
                 Err(e)
@@ -270,6 +270,7 @@ pub async fn switch_loader_context(
 
 #[cfg(test)]
 mod tests {
+    #![cfg_attr(not(feature = "tokio"), allow(dead_code, unused_imports))]
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -405,7 +406,8 @@ mod tests {
         assert_eq!(opposite(ModLoader::Quilt), ModLoader::Fabric);
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn switch_loader_context_swaps_to_fabric() {
         let base = temp_dir();
         let dir = base.join("1.16.5");
@@ -447,7 +449,8 @@ mod tests {
         std::fs::remove_dir_all(&base).ok();
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn switch_loader_context_errors_when_target_missing() {
         let base = temp_dir();
         let dir = base.join("1.16.5");
@@ -482,7 +485,8 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn switch_loader_context_retries_then_errors_on_locked_file() {
         use std::os::windows::fs::OpenOptionsExt;
 

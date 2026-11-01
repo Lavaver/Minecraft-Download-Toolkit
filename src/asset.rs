@@ -57,7 +57,7 @@ impl AssetRegistry {
         fetch_index_file(asset_index, &local_index, &cache_dir, downloader, mirror, urls, reporter).await?;
 
         // 2. Parse the index and sync its assets.
-        let content = tokio::fs::read_to_string(&local_index).await?;
+        let content = crate::io::read_to_string(&local_index).await?;
         let index: AssetIndex = serde_json::from_str(&content)?;
         AssetRegistry::new(index, root, minecraft_version)
             .sync(downloader, mirror, urls, reporter)
@@ -71,7 +71,7 @@ impl AssetRegistry {
         minecraft_version: &str,
     ) -> Result<Self, MdtError> {
         let path = root.join("assets").join("indexes").join(format!("{index_id}.json"));
-        let content = tokio::fs::read_to_string(&path).await?;
+        let content = crate::io::read_to_string(&path).await?;
         let index: AssetIndex = serde_json::from_str(&content)?;
         Ok(Self::new(index, root, minecraft_version))
     }
@@ -130,7 +130,7 @@ impl AssetRegistry {
     pub async fn missing_locally(&self) -> Result<Vec<AssetObject>, MdtError> {
         let objects = self.objects.clone();
         let objects_dir = self.objects_dir.clone();
-        tokio::task::spawn_blocking(move || -> Result<Vec<AssetObject>, MdtError> {
+        crate::io::spawn_blocking(move || -> Result<Vec<AssetObject>, MdtError> {
             let mut missing: Vec<AssetObject> = objects
                 .values()
                 .filter(|object| !cache_has(&object_path(&objects_dir, &object.hash), object))
@@ -269,11 +269,16 @@ fn sha1_of_file(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #![cfg_attr(not(feature = "tokio"), allow(dead_code, unused_imports))]
     use super::*;
-    use crate::customize::{HttpDownloader, StderrReporter};
+    use crate::customize::StderrReporter;
+    #[cfg(feature = "tokio")]
+    use crate::customize::HttpDownloader;
     use sha1::{Digest, Sha1};
     use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "tokio")]
     use wiremock::matchers::{method, path};
+#[cfg(feature = "tokio")]
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -283,6 +288,7 @@ mod tests {
         std::env::temp_dir().join(format!("mdt-asset-{tag}-{}-{n}", std::process::id()))
     }
 
+#[cfg(feature = "tokio")]
     fn test_client() -> HttpDownloader {
         HttpDownloader::new(reqwest::Client::builder().no_proxy().build().unwrap())
     }
@@ -304,7 +310,8 @@ mod tests {
         )
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn missing_locally_lists_everything_when_cache_is_cold() {
         let root = unique_dir("cold");
         let registry_dir = unique_dir("cold-registry");
@@ -318,7 +325,8 @@ mod tests {
         std::fs::remove_dir_all(&registry_dir).ok();
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn missing_locally_skips_warm_cache_and_flags_tampered_files() {
         let root = unique_dir("warm");
         let registry_dir = unique_dir("warm-registry");
@@ -350,7 +358,8 @@ mod tests {
         std::fs::remove_dir_all(&registry_dir).ok();
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn sync_copies_from_global_registry_to_local_without_network() {
         let root = unique_dir("sync-local");
         let registry_dir = unique_dir("sync-registry");
@@ -377,7 +386,8 @@ mod tests {
         std::fs::remove_dir_all(&registry_dir).ok();
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn fetch_index_file_warms_local_from_global_cache() {
         let root = unique_dir("index");
         let cache_dir = unique_dir("index-cache");
@@ -408,7 +418,8 @@ mod tests {
         std::fs::remove_dir_all(&cache_dir).ok();
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn fetch_index_file_downloads_on_cache_miss() {
         let server = MockServer::start().await;
         let content = br#"{"objects":{}}"#.to_vec();

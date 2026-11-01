@@ -28,7 +28,7 @@ We've handled a lot of the behind-the-scenes work for you, hiding many of the im
 
 ```toml
 [dependencies]
-mdt-minecraft = "0.6.6"
+mdt-minecraft = "0.6.9"
 ```
 
 ## Quick start
@@ -160,13 +160,18 @@ Under the hood `full_install!(client, "1.20.1", loader, "ver")` expands to
 
 ## Feature flags
 
-The core library has no terminal dependencies by default:
+Three transport forms, plus optional terminal extras:
 
 ```toml
-mdt-minecraft = "0.6.6"                                              # library only
-mdt-minecraft = { version = "0.6.6", features = ["tui"] }            # + TUI
-mdt-minecraft = { version = "0.6.6", features = ["cli"] }            # + CLI and TUI
+mdt-minecraft = "0.6.9"                                                       # async (tokio + reqwest) — the default
+mdt-minecraft = { version = "0.6.9", default-features = false, features = ["blocking"] }  # sync (ureq), no tokio/reqwest
+mdt-minecraft = { version = "0.6.9", default-features = false }               # bare engine: inject your own Downloader
+mdt-minecraft = { version = "0.6.9", features = ["tui"] }                     # + TUI
+mdt-minecraft = { version = "0.6.9", features = ["cli"] }                     # + CLI and TUI
 ```
+
+The `blocking` feature adds a synchronous `BlockingClient` with the same methods, and its runtime
+dependency tree contains no `tokio` or `reqwest`.
 
 ## Docs
 

@@ -30,7 +30,7 @@ MDT 是一个帮你填满 `.minecraft` 目录的小库——原版版本、模�
 
 ```toml
 [dependencies]
-mdt-minecraft = "0.6.6"
+mdt-minecraft = "0.6.9"
 ```
 
 ## 快速上手
@@ -86,7 +86,7 @@ client.uninstall_modloader(&vanilla, ModLoader::Quilt).await?;
 |--------------------------|----------------------------------------------------------------------|
 | `Mirror::BMCLAPI`        | 社区镜像（默认）。代理 Mojang、Fabric、Forge、NeoForge、LiteLoader。 |
 | `Mirror::Mojang`         | 官方服务器。                                                         |
-| `Mirror::Custom("name")` | 你自己的 provider，在 `providers.compile.toml` 里声明为 `[name]`。           |
+| `Mirror::Custom("name")` | 你自己的 provider，在 `providers.compile.toml` 里声明为 `[name]`。   |
 
 请求失败会自动回退到对向镜像（自定义镜像回退到 `BMCLAPI`）。端点与重写规则写在 [`providers.compile.toml`](providers.compile.toml) 里——见 [docs/mirror_toml.md](docs/mirror_toml.md) 和 [docs/mirror_uri.md](docs/mirror_uri.md)。
 
@@ -156,13 +156,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Feature flags
 
-核心库默认没有终端依赖：
+三种传输形态，外加可选的终端扩展：
 
 ```toml
-mdt-minecraft = "0.6.6"                                              # 仅库
-mdt-minecraft = { version = "0.6.6", features = ["tui"] }            # + TUI
-mdt-minecraft = { version = "0.6.6", features = ["cli"] }            # + CLI 和 TUI
+mdt-minecraft = "0.6.9"                                                       # 异步（tokio + reqwest）——默认
+mdt-minecraft = { version = "0.6.9", default-features = false, features = ["blocking"] }  # 同步（ureq），无 tokio/reqwest
+mdt-minecraft = { version = "0.6.9", default-features = false }               # 纯引擎：自行注入 Downloader
+mdt-minecraft = { version = "0.6.9", features = ["tui"] }                     # + TUI
+mdt-minecraft = { version = "0.6.9", features = ["cli"] }                     # + CLI 和 TUI
 ```
+
+`blocking` 特性会提供一个同名方法的同步 `BlockingClient`，其运行时依赖树不含 `tokio` 或 `reqwest`。
 
 ## 文档
 

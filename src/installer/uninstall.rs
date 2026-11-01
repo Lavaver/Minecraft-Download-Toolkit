@@ -50,12 +50,12 @@ pub async fn uninstall_modloader(
     // 4. Multi-threaded scan → MCR markers.
     let vanilla_json_path = version_json_path(vanilla_dir)?;
     let marker_dir = vanilla_dir.join(".mdt-mcr");
-    let _ = tokio::fs::remove_dir_all(&marker_dir).await;
+    let _ = crate::io::remove_dir_all(&marker_dir).await;
 
     let manifest_for_scan = manifest.clone();
     let scan_dir = vanilla_dir.to_path_buf();
     let scan_json = vanilla_json_path.clone();
-    let scan = tokio::task::spawn_blocking(move || {
+    let scan = crate::io::spawn_blocking(move || {
         mcr::scan_manifest(&manifest_for_scan, &scan_dir, &scan_json)
     })
     .await??;
@@ -66,16 +66,16 @@ pub async fn uninstall_modloader(
     execute_restore(downloader, mirror, concurrency, &scan, reporter).await?;
 
     // 6. Rebuild the base Minecraft JSON.
-    tokio::fs::write(&vanilla_json_path, &vanilla_text).await?;
+    crate::io::write(&vanilla_json_path, &vanilla_text).await?;
 
     // 7. Full verification against the in-memory manifest table.
     let manifest_for_verify = manifest;
-    tokio::task::spawn_blocking(move || mcr::verify_manifest(&manifest_for_verify))
+    crate::io::spawn_blocking(move || mcr::verify_manifest(&manifest_for_verify))
         .await?
         .map_err(|e| e.context(format!("uninstalling {}", loader.display_name())))?;
 
     // Success: drop the marker files now that the revert is complete.
-    let _ = tokio::fs::remove_dir_all(&marker_dir).await;
+    let _ = crate::io::remove_dir_all(&marker_dir).await;
 
     Ok(())
 }
@@ -110,7 +110,7 @@ async fn execute_restore(
     }
 
     for path in &scan.removed {
-        match tokio::fs::remove_file(path).await {
+        match crate::io::remove_file(path).await {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {

@@ -15,6 +15,7 @@ use futures::FutureExt;
 use crate::customize::{Downloader, ProgressReporter};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
+#[cfg(feature = "tokio")]
 use tokio::io::AsyncReadExt;
 
 use crate::error::{io_error, MdtError};
@@ -269,20 +270,40 @@ struct Throttle {
 
 /// Stream a file in chunks and compute its SHA-1, avoiding loading the whole file into memory.
 async fn sha1_file(path: &Path) -> Result<String, MdtError> {
-    let file = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| MdtError::IoError(e).context(format!("opening {}", path.display())))?;
-    let mut reader = tokio::io::BufReader::new(file);
-    let mut hasher = Sha1::new();
-    let mut buf = vec![0u8; 8192];
-    loop {
-        let n = reader.read(&mut buf).await?;
-        if n == 0 {
-            break;
+    #[cfg(not(feature = "tokio"))]
+    {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path)
+            .map_err(|e| MdtError::IoError(e).context(format!("opening {}", path.display())))?;
+        let mut hasher = Sha1::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
         }
-        hasher.update(&buf[..n]);
+        Ok(hex::encode(hasher.finalize()))
     }
-    Ok(hex::encode(hasher.finalize()))
+
+    #[cfg(feature = "tokio")]
+    {
+        let file = tokio::fs::File::open(path)
+            .await
+            .map_err(|e| MdtError::IoError(e).context(format!("opening {}", path.display())))?;
+        let mut reader = tokio::io::BufReader::new(file);
+        let mut hasher = Sha1::new();
+        let mut buf = vec![0u8; 8192];
+        loop {
+            let n = reader.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(hex::encode(hasher.finalize()))
+    }
 }
 
 /// Download a single file and verify its SHA-1, trying a chain of URLs until one works.
@@ -313,7 +334,7 @@ async fn download_from_candidates(
             Err(e) => {
                 // Remove any partial file so the next candidate (or a later pre-check) doesn't
                 // mistake a truncated download for a complete one.
-                let _ = tokio::fs::remove_file(&task.dest_path).await;
+                let _ = crate::io::remove_file(&task.dest_path).await;
                 last_err = Some(e);
             }
         }
@@ -372,13 +393,13 @@ async fn download_from_url(
                 actual,
             });
         }
-        tokio::fs::rename(&tmp, &task.dest_path).await?;
+        crate::io::rename(&tmp, &task.dest_path).await?;
         Ok::<_, MdtError>(())
     }
     .await;
 
     if result.is_err() {
-        let _ = tokio::fs::remove_file(&tmp).await;
+        let _ = crate::io::remove_file(&tmp).await;
     }
     result
 }
@@ -414,12 +435,12 @@ async fn download_with_retries(
         if attempt > 0 {
             let base = Duration::from_secs(1u64 << (attempt - 1)); // 1s, 2s, 4s
             let jitter = Duration::from_millis(jitter_millis());
-            tokio::time::sleep(base + jitter).await;
+            crate::io::sleep(base + jitter).await;
         }
         match download_file_stream(task, mirror, urls, downloader).await {
             Ok(()) => return Ok(()),
             Err(e) => {
-                let _ = tokio::fs::remove_file(&task.dest_path).await;
+                let _ = crate::io::remove_file(&task.dest_path).await;
                 last_err = Some(e);
             }
         }
@@ -444,7 +465,7 @@ async fn download_single_file(
     // 1. Pre-check: skip if the file already exists and its SHA-1 matches.
     let mut need_download = true;
     if task.dest_path.exists() {
-        let meta = tokio::fs::metadata(&task.dest_path).await?;
+        let meta = crate::io::metadata(&task.dest_path).await?;
         if meta.len() == task.size {
             let hash = sha1_file(&task.dest_path).await?;
             if hash == task.sha1 {
@@ -452,14 +473,14 @@ async fn download_single_file(
             }
         }
         if need_download {
-            tokio::fs::remove_file(&task.dest_path).await?;
+            crate::io::remove_file(&task.dest_path).await?;
         }
     }
 
     // 2. Download if necessary, retrying transient failures with exponential backoff.
     if need_download {
         if let Some(parent) = task.dest_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+            crate::io::create_dir_all(parent).await?;
         }
         if let Err(e) = download_with_retries(&task, mirror, urls, downloader).await {
             eprintln!(
@@ -474,7 +495,7 @@ async fn download_single_file(
     // 3. Extract natives if requested.
     if let Some(extract_dir) = task.extract_to {
         let dest_path = task.dest_path.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), MdtError> {
+        crate::io::spawn_blocking(move || -> Result<(), MdtError> {
             let file = std::fs::File::open(&dest_path)
                 .map_err(|e| MdtError::IoError(e).context(format!("opening natives jar {}", dest_path.display())))?;
             let mut archive = zip::ZipArchive::new(file)?;
@@ -626,11 +647,14 @@ pub fn build_tasks_from_asset_index(asset_index: &AssetIndex, root_dir: &Path) -
 
 #[cfg(test)]
 mod tests {
+    #![cfg_attr(not(feature = "tokio"), allow(dead_code, unused_imports))]
     use super::{
         download_from_candidates, download_from_url, evaluate_rules, execute_downloads,
         fallback_urls, DownloadTask, OsRule, Rule,
     };
-    use crate::customize::{HttpDownloader, ProgressReporter, StderrReporter};
+    use crate::customize::{ProgressReporter, StderrReporter};
+    #[cfg(feature = "tokio")]
+    use crate::customize::HttpDownloader;
     use crate::error::MdtError;
     use crate::mirror::Mirror;
     use crate::urls::ManifestUrls;
@@ -638,7 +662,9 @@ mod tests {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "tokio")]
     use wiremock::matchers::{method, path};
+#[cfg(feature = "tokio")]
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -666,6 +692,7 @@ mod tests {
 
     /// A downloader over an HTTP client that ignores any system proxy, so tests always reach the
     /// local mock server (reqwest 0.13 otherwise routes through the OS proxy, which 404s `127.0.0.1`).
+#[cfg(feature = "tokio")]
     fn test_client() -> HttpDownloader {
         HttpDownloader::new(reqwest::Client::builder().no_proxy().build().unwrap())
     }
@@ -734,7 +761,8 @@ mod tests {
 
     // ===== download_from_url =====
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn download_from_url_writes_and_verifies() {
         let server = MockServer::start().await;
         let content = b"hello mdt, this is a jar".to_vec();
@@ -754,7 +782,8 @@ mod tests {
         let _ = std::fs::remove_file(&dest);
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn download_from_url_403_is_network_error() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -772,7 +801,8 @@ mod tests {
         assert!(matches!(err, MdtError::NetworkError(_)), "got {err:?}");
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn download_from_url_checksum_mismatch_removes_file() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -793,7 +823,8 @@ mod tests {
 
     // ===== download_from_candidates (fallback loop) =====
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn download_candidates_falls_back_after_403() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -822,7 +853,8 @@ mod tests {
         let _ = std::fs::remove_file(&dest);
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn download_candidates_falls_back_after_checksum_mismatch() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -851,7 +883,8 @@ mod tests {
         let _ = std::fs::remove_file(&dest);
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn download_candidates_returns_last_error_when_all_fail() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -879,7 +912,8 @@ mod tests {
         assert!(!dest.exists(), "no partial file should remain");
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn download_candidates_empty_list_is_invalid_manifest() {
         let dest = unique_path("cands-empty");
         let content = b"x".to_vec();
@@ -892,7 +926,8 @@ mod tests {
 
     // ===== execute_downloads (concurrency path) =====
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn execute_downloads_downloads_and_verifies_concurrently() {
         let server = MockServer::start().await;
         let content_a = b"asset a".to_vec();
@@ -926,7 +961,8 @@ mod tests {
         let _ = std::fs::remove_file(&dest_b);
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn execute_downloads_empty_tasks_is_error() {
         let urls = ManifestUrls::try_new(&Mirror::Mojang).unwrap();
         let http = test_client();
@@ -962,7 +998,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn execute_downloads_reports_through_custom_reporter() {
         let server = MockServer::start().await;
         let content = b"asset".to_vec();

@@ -5,10 +5,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::asset::AssetRegistry;
-use crate::customize::{Downloader, HttpDownloader, ProgressReporter, StderrReporter};
+use crate::customize::{Downloader, ProgressReporter, StderrReporter};
+#[cfg(feature = "tokio")]
+use crate::customize::HttpDownloader;
+#[cfg(all(feature = "blocking", not(feature = "tokio")))]
+use crate::customize::UreqDownloader;
 use crate::downloader::{self, VersionJson};
 use crate::dual_loader::{self, DualLoaderInfo, DualLoaderState};
 use crate::error::MdtError;
+#[cfg(feature = "tokio")]
 use crate::http;
 use crate::installer::{self, InstallRequest, InstalledVersion};
 use crate::manifest::{self, latest_stable_loader_version, VersionEntry};
@@ -25,7 +30,7 @@ const DEFAULT_CONCURRENCY: usize = 3;
 /// active [`Mirror`], and the `.minecraft` root directory. Build one with [`MdtClient::builder`]
 /// and reuse it for as many installs as you want.
 ///
-/// ```no_run
+/// ```ignore
 /// use mdt::{MdtClient, Mirror, ModLoader};
 ///
 /// #[tokio::main]
@@ -45,6 +50,7 @@ const DEFAULT_CONCURRENCY: usize = 3;
 /// ```
 #[derive(Clone)]
 pub struct MdtClient {
+    #[cfg(feature = "tokio")]
     http: reqwest::Client,
     downloader: Arc<dyn Downloader>,
     mirror: Mirror,
@@ -64,6 +70,7 @@ impl MdtClient {
     }
 
     /// The shared HTTP client (connection-pooled, with a browser User-Agent).
+    #[cfg(feature = "tokio")]
     pub fn http(&self) -> &reqwest::Client {
         &self.http
     }
@@ -136,8 +143,8 @@ impl MdtClient {
 
         // Save the vanilla version JSON.
         let vdir = self.root.join("versions").join(&version_json.id);
-        tokio::fs::create_dir_all(&vdir).await?;
-        tokio::fs::write(vdir.join(format!("{}.json", version_json.id)), &text).await?;
+        crate::io::create_dir_all(&vdir).await?;
+        crate::io::write(vdir.join(format!("{}.json", version_json.id)), &text).await?;
 
         // Client JAR + libraries (+ asset index). Vanilla stays untouched.
         let tasks = downloader::build_tasks_from_version_json(&version_json, &self.root);
@@ -423,7 +430,7 @@ impl MdtClient {
     ) -> Result<(), MdtError> {
         let installed = self.install_modloader(version_dir, loader, version, false).await?;
         let canonical = version_dir.join(format!("{}.json", installed.id));
-        tokio::fs::copy(&installed.version_json, &canonical).await?;
+        crate::io::copy(&installed.version_json, &canonical).await?;
         Ok(())
     }
 
@@ -448,7 +455,7 @@ impl MdtClient {
             loader.display_name(),
             version
         ));
-        tokio::fs::copy(&active, &canonical).await?;
+        crate::io::copy(&active, &canonical).await?;
         Ok(())
     }
 
@@ -577,11 +584,31 @@ impl MdtClientBuilder {
     /// Finish building: creates the root directory and the shared HTTP client.
     pub fn build(self) -> Result<MdtClient, MdtError> {
         std::fs::create_dir_all(&self.root)?;
+
+        #[cfg(feature = "tokio")]
         let http = http::build_client(self.proxy.as_deref(), self.connect_timeout, self.read_timeout)?;
-        let downloader = self
-            .downloader
-            .unwrap_or_else(|| Arc::new(HttpDownloader::new(http.clone())));
+
+        let downloader = self.downloader.unwrap_or_else(|| {
+            #[cfg(all(feature = "tokio", not(feature = "blocking")))]
+            {
+                return Arc::new(HttpDownloader::new(http.clone()));
+            }
+            #[cfg(all(feature = "blocking", not(feature = "tokio")))]
+            {
+                return Arc::new(UreqDownloader);
+            }
+            #[cfg(all(feature = "blocking", feature = "tokio"))]
+            {
+                return Arc::new(HttpDownloader::new(http.clone()));
+            }
+            #[cfg(not(any(feature = "blocking", feature = "tokio")))]
+            {
+                panic!("must provide a custom downloader when both `tokio` and `blocking` features are disabled");
+            }
+        });
+
         Ok(MdtClient {
+            #[cfg(feature = "tokio")]
             http,
             downloader,
             mirror: self.mirror,

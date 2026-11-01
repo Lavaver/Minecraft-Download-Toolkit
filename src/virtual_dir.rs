@@ -145,7 +145,7 @@ pub async fn mount_all(mounts: Vec<VirtualDir>, concurrency: usize) -> Result<()
             POLL_INTERVAL.as_secs(),
         );
 
-        tokio::time::sleep(POLL_INTERVAL).await;
+        crate::io::sleep(POLL_INTERVAL).await;
         elapsed += POLL_INTERVAL;
         pending = locked;
     }
@@ -161,7 +161,7 @@ pub async fn mount_all(mounts: Vec<VirtualDir>, concurrency: usize) -> Result<()
 async fn mount_file(source: &Path, target: &Path) -> MountAttempt {
     // The target's parent directory must exist before we link into it.
     if let Some(parent) = target.parent() {
-        if let Err(e) = tokio::fs::create_dir_all(parent).await {
+        if let Err(e) = crate::io::create_dir_all(parent).await {
             return MountAttempt::Failed(MdtError::VirtualDirMountFailed(format!(
                 "cannot create parent directory {}: {e}",
                 parent.display()
@@ -170,7 +170,7 @@ async fn mount_file(source: &Path, target: &Path) -> MountAttempt {
     }
 
     // A symlink already pointing at the source is done — leave it alone (idempotent re-mount).
-    if let Ok(link) = tokio::fs::read_link(target).await {
+    if let Ok(link) = crate::io::read_link(target).await {
         if link == source {
             return MountAttempt::Mounted;
         }
@@ -179,7 +179,7 @@ async fn mount_file(source: &Path, target: &Path) -> MountAttempt {
     // Replace a stale target (a physical file, a wrong symlink, or a broken symlink). Removing a
     // hardlink/symlink never touches the registry source. A locked target is left in place for a
     // later attempt instead of being deleted.
-    match tokio::fs::remove_file(target).await {
+    match crate::io::remove_file(target).await {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) if is_lock_error(&e) => return MountAttempt::Locked,
@@ -192,7 +192,7 @@ async fn mount_file(source: &Path, target: &Path) -> MountAttempt {
     }
 
     // 1. Hardlink — instant, zero extra space; only works within one volume.
-    match tokio::fs::hard_link(source, target).await {
+    match crate::io::hard_link(source, target).await {
         Ok(()) => return MountAttempt::Mounted,
         Err(e) if is_lock_error(&e) => return MountAttempt::Locked,
         Err(_) => {} // fall through to the next strategy
@@ -210,7 +210,7 @@ async fn mount_file(source: &Path, target: &Path) -> MountAttempt {
         "[mdt] WARN: Hardlink/Symlink failed. Falling back to physical copy for {}.",
         target.display()
     );
-    match tokio::fs::copy(source, target).await {
+    match crate::io::copy(source, target).await {
         Ok(_) => MountAttempt::Mounted,
         Err(e) if is_lock_error(&e) => MountAttempt::Locked,
         Err(e) if is_disk_full(&e) => MountAttempt::Failed(MdtError::DiskFull(format!(
@@ -251,19 +251,32 @@ fn blocked_names(locked: &[VirtualDir]) -> String {
 }
 
 /// Create a file symlink using the platform-appropriate API.
-#[cfg(unix)]
+#[cfg(all(unix, not(feature = "tokio")))]
+async fn symlink_file(source: &Path, target: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(source, target)
+}
+
+/// Create a file symlink using the platform-appropriate API.
+#[cfg(all(unix, feature = "tokio"))]
 async fn symlink_file(source: &Path, target: &Path) -> std::io::Result<()> {
     tokio::fs::symlink(source, target).await
 }
 
 /// Create a file symlink using the platform-appropriate API.
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "tokio")))]
+async fn symlink_file(source: &Path, target: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_file(source, target)
+}
+
+/// Create a file symlink using the platform-appropriate API.
+#[cfg(all(windows, feature = "tokio"))]
 async fn symlink_file(source: &Path, target: &Path) -> std::io::Result<()> {
     tokio::fs::symlink_file(source, target).await
 }
 
 #[cfg(test)]
 mod tests {
+    #![cfg_attr(not(feature = "tokio"), allow(dead_code, unused_imports))]
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -274,7 +287,8 @@ mod tests {
         std::env::temp_dir().join(format!("mdt-vdir-{}-{n}", std::process::id()))
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn mount_creates_target_and_is_idempotent() {
         let dir = temp_dir();
         std::fs::create_dir_all(&dir).unwrap();
@@ -293,7 +307,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn mount_replaces_stale_target() {
         let dir = temp_dir();
         std::fs::create_dir_all(&dir).unwrap();
@@ -310,7 +325,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn mount_all_mounts_a_batch() {
         let dir = temp_dir();
         std::fs::create_dir_all(&dir).unwrap();

@@ -305,7 +305,7 @@ pub async fn fetch_all_manifests(
     downloader: &dyn Downloader,
     mirror: &Mirror,
 ) -> Result<ManifestData, MdtError> {
-    let (minecraft, forge, fabric, quilt, neoforge, liteloader) = tokio::try_join!(
+    let (minecraft, forge, fabric, quilt, neoforge, liteloader) = futures::try_join!(
         fetch_minecraft_version_manifest(downloader, mirror),
         fetch_forge_manifest(downloader, mirror),
         fetch_fabric_manifest(downloader, mirror),
@@ -423,16 +423,22 @@ pub fn neoforge_mc_prefix(mc_version: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #![cfg_attr(not(feature = "tokio"), allow(dead_code, unused_imports))]
     use super::*;
+    #[cfg(feature = "tokio")]
     use crate::customize::HttpDownloader;
+#[cfg(feature = "tokio")]
     use wiremock::matchers::{method, path};
+#[cfg(feature = "tokio")]
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+#[cfg(feature = "tokio")]
     fn test_client() -> HttpDownloader {
         HttpDownloader::new(reqwest::Client::builder().no_proxy().build().unwrap())
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn fetch_text_falls_back_between_candidates() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -473,7 +479,8 @@ mod tests {
         assert_eq!(latest_stable_loader_version(&[]), None);
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn fetch_text_returns_last_error_when_all_candidates_fail() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))

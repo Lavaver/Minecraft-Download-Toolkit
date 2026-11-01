@@ -171,19 +171,19 @@ fn is_marker_file(name: &str) -> bool {
 /// `[Filename].pinned.remove` (removed). Execution is driven from the in-memory [`ScanResult`];
 /// these files exist so an interrupted revert can be inspected (and re-run safely).
 pub async fn write_markers(scan: &ScanResult, marker_dir: &Path) -> Result<(), MdtError> {
-    tokio::fs::create_dir_all(marker_dir).await?;
+    crate::io::create_dir_all(marker_dir).await?;
     for m in &scan.modified {
-        tokio::fs::write(marker_dir.join(format!("{}.pinned", m.sha1)), b"").await?;
+        crate::io::write(marker_dir.join(format!("{}.pinned", m.sha1)), b"").await?;
     }
     for m in &scan.created {
-        tokio::fs::write(marker_dir.join(format!("{}.pinned.add", m.sha1)), b"").await?;
+        crate::io::write(marker_dir.join(format!("{}.pinned.add", m.sha1)), b"").await?;
     }
     for path in &scan.removed {
         let base = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("removed");
-        tokio::fs::write(marker_dir.join(format!("{base}.pinned.remove")), b"").await?;
+        crate::io::write(marker_dir.join(format!("{base}.pinned.remove")), b"").await?;
     }
     Ok(())
 }

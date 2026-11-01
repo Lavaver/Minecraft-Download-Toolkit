@@ -11,10 +11,14 @@ use std::pin::Pin;
 use std::sync::Mutex;
 use std::time::Duration;
 
+#[cfg(feature = "tokio")]
 use futures::StreamExt;
+#[cfg(feature = "tokio")]
 use tokio::io::AsyncWriteExt;
 
-use crate::error::{io_error, MdtError};
+use crate::error::MdtError;
+#[cfg(any(feature = "tokio", feature = "blocking"))]
+use crate::error::io_error;
 
 // ===== progress reporting =====
 
@@ -213,10 +217,12 @@ pub trait Downloader: Send + Sync {
 }
 
 /// The default [`Downloader`], backed by a [`reqwest::Client`].
+#[cfg(feature = "tokio")]
 pub struct HttpDownloader {
     client: reqwest::Client,
 }
 
+#[cfg(feature = "tokio")]
 impl HttpDownloader {
     /// Build a downloader over an existing client.
     #[must_use]
@@ -225,6 +231,7 @@ impl HttpDownloader {
     }
 }
 
+#[cfg(feature = "tokio")]
 impl Downloader for HttpDownloader {
     fn download<'a>(
         &'a self,
@@ -269,6 +276,49 @@ impl Downloader for HttpDownloader {
                 .await?
                 .error_for_status()?;
             Ok(resp.text().await?)
+        })
+    }
+}
+
+/// A synchronous [`Downloader`] backed by [`ureq`], for the `blocking` feature.
+///
+/// It performs the request and file I/O synchronously, then returns a ready future — so the whole
+/// pipeline can be driven by `futures::executor::block_on` with no Tokio runtime.
+#[cfg(feature = "blocking")]
+#[derive(Default)]
+pub struct UreqDownloader;
+
+#[cfg(feature = "blocking")]
+impl Downloader for UreqDownloader {
+    fn download<'a>(
+        &'a self,
+        url: &'a str,
+        dest: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<(), MdtError>> + Send + 'a>> {
+        let url = url.to_string();
+        let dest = dest.to_path_buf();
+        Box::pin(async move {
+            let resp = ureq::get(&url).call().map_err(MdtError::from)?;
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| io_error(e, "during download"))?;
+            }
+            let mut out = std::fs::File::create(&dest)
+                .map_err(|e| io_error(e, "during download"))?;
+            let mut reader = resp.into_reader();
+            std::io::copy(&mut reader, &mut out)
+                .map_err(|e| io_error(e, "during download"))?;
+            Ok(())
+        })
+    }
+
+    fn fetch<'a>(
+        &'a self,
+        url: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, MdtError>> + Send + 'a>> {
+        let url = url.to_string();
+        Box::pin(async move {
+            let resp = ureq::get(&url).call().map_err(MdtError::from)?;
+            resp.into_string().map_err(MdtError::from)
         })
     }
 }

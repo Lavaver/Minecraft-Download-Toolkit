@@ -91,7 +91,7 @@ macro_rules! download_task {
 /// version first (if it isn't already present), then the loader. Pass a trailing `false` to install
 /// the loader in place instead of copy-on-write.
 ///
-/// ```no_run
+/// ```ignore
 /// use mdt::{full_install, MdtClient, Mirror, ModLoader};
 ///
 /// #[tokio::main]

@@ -1,4 +1,4 @@
-//! # MDT — Minecraft Download Toolkit
+//! # Minecraft Download Toolkit
 //!
 //! [![Crates.io](https://img.shields.io/crates/v/mdt-minecraft.svg)](https://crates.io/crates/mdt-minecraft)
 //! [![Documentation](https://docs.rs/mdt-minecraft/badge.svg)](https://docs.rs/mdt-minecraft)
@@ -8,7 +8,7 @@
 //! It's the plumbing a launcher sits on top of — no UI, no prompts, just typed functions that
 //! return `Result`. Build a launcher in three lines:
 //!
-//! ```no_run
+//! ```ignore
 //! use mdt::{MdtClient, Mirror, ModLoader};
 //!
 //! #[tokio::main]
@@ -51,7 +51,7 @@
 //! To add a custom mirror, drop a `[name]` section in `providers.compile.toml`, rebuild, and pick
 //! it at runtime:
 //!
-//! ```no_run
+//! ```ignore
 //! use mdt::{MdtClient, Mirror};
 //!
 //! #[tokio::main]
@@ -74,14 +74,35 @@
 //!
 //! [`version_dir!`], [`download_task!`], and [`full_install!`] are one-line shortcuts for isolated
 //! paths, download tasks, and loader installs.
+//!
+//! # Async vs blocking
+//!
+//! The default API is `async` (Tokio). Enable the `blocking` feature to get a synchronous
+//! `BlockingClient` with the same method names, driven by `futures::executor::block_on` with
+//! **no Tokio runtime** — the core pipeline swaps `tokio::fs` → `std::fs` and
+//! `tokio::time` → `std::thread` at compile time (see the internal `io` module).
+//!
+//! Choose your branch:
+//!
+//! * **Async** — A popular choice among general developers. It provides a comprehensive and powerful asynchronous download and installation engine, and the API is simple and easy to use; just `.await`. (At least for a full Minecraft launcher)
+//! * **Blocking** — If you just want to write ordinary synchronous code, are using a command-line interface (CLI), or simply want to avoid Tokio’s *"抖M式" design* (BTW, I won't stop you, lol), then go with this one. Inject a synchronous
+//!   `Downloader` (e.g. `reqwest::blocking`) and call `BlockingClient` from a `std::thread`:
+//!
+//! ```toml
+//! mdt-minecraft = { version = "0.6", features = ["blocking"] }
+//! ```
 
 mod client;
 mod customize;
 mod error;
+#[cfg(feature = "tokio")]
 mod http;
+mod io;
 mod macros;
 
 pub mod asset;
+#[cfg(feature = "blocking")]
+pub mod blocking;
 pub mod downloader;
 pub mod dual_loader;
 pub mod installer;
@@ -100,11 +121,17 @@ pub mod cli;
 pub mod tui;
 
 pub use asset::AssetRegistry;
+#[cfg(feature = "blocking")]
+pub use blocking::{BlockingClient, BlockingClientBuilder};
 pub use client::{MdtClient, MdtClientBuilder};
 pub use customize::{
-    format_bytes, format_duration, Downloader, FsRegistryCache, HttpDownloader, ProgressReporter,
-    RegistryCache, StderrReporter,
+    format_bytes, format_duration, Downloader, FsRegistryCache, ProgressReporter, RegistryCache,
+    StderrReporter,
 };
+#[cfg(feature = "tokio")]
+pub use customize::HttpDownloader;
+#[cfg(feature = "blocking")]
+pub use customize::UreqDownloader;
 pub use downloader::{AssetIndex, AssetObject, DownloadTask, VersionJson};
 pub use dual_loader::{DualLoaderInfo, DualLoaderState};
 pub use error::MdtError;

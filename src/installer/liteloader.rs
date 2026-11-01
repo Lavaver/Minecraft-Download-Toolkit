@@ -95,9 +95,9 @@ pub async fn install(
     };
 
     let vdir = target_version_dir(&req, &id);
-    tokio::fs::create_dir_all(&vdir).await?;
+    crate::io::create_dir_all(&vdir).await?;
     let json_path = vdir.join(format!("{id}.json"));
-    tokio::fs::write(&json_path, json.to_pretty_json()?).await?;
+    crate::io::write(&json_path, json.to_pretty_json()?).await?;
 
     // In-place installs take over the vanilla JSON's filename so the launcher sees the loader
     // version; the vanilla JSON is backed up as `.mcvanila` for the uninstall flow.

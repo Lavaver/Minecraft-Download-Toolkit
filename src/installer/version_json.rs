@@ -208,9 +208,9 @@ pub(super) async fn swap_loader_json_in_place(
     let backup_json = target_dir.join(format!("{mc_version}.json.mcvanila"));
 
     if vanilla_json.exists() && !backup_json.exists() {
-        tokio::fs::rename(&vanilla_json, &backup_json).await?;
+        crate::io::rename(&vanilla_json, &backup_json).await?;
     }
-    tokio::fs::rename(&loader_json, &vanilla_json).await?;
+    crate::io::rename(&loader_json, &vanilla_json).await?;
     Ok(())
 }
 
@@ -258,9 +258,9 @@ pub async fn install_from_profile(
 
     let profile = apply_mirror_to_json(profile, &req.mirror, urls);
     let vdir = target_version_dir(req, &id);
-    tokio::fs::create_dir_all(&vdir).await?;
+    crate::io::create_dir_all(&vdir).await?;
     let json_path = vdir.join(format!("{id}.json"));
-    tokio::fs::write(&json_path, serde_json::to_string_pretty(&profile)?).await?;
+    crate::io::write(&json_path, serde_json::to_string_pretty(&profile)?).await?;
 
     // In-place installs take over the vanilla JSON's filename so the launcher sees the loader
     // version; the vanilla JSON is backed up as `.mcvanila` for the uninstall flow.
@@ -302,7 +302,7 @@ pub async fn install_legacy_forge(
     // 1. Flatten the installer's `maven/` into `libraries/`.
     let maven_src = unpack.join("maven");
     if !maven_src.exists() {
-        let _ = tokio::fs::remove_dir_all(&temp).await;
+        let _ = crate::io::remove_dir_all(&temp).await;
         return Err(MdtError::LoaderInstallFailed(
             "legacy Forge installer is missing `maven/`".to_string(),
         ));
@@ -311,7 +311,7 @@ pub async fn install_legacy_forge(
 
     // 2. Read and mirror `version.json`.
     let vjson_path = unpack.join("version.json");
-    let raw_text = tokio::fs::read_to_string(&vjson_path).await.map_err(|e| {
+    let raw_text = crate::io::read_to_string(&vjson_path).await.map_err(|e| {
         MdtError::IoError(e).context(format!("installer is missing version.json at {}", vjson_path.display()))
     })?;
     let mut raw: serde_json::Value = serde_json::from_str(&raw_text)
@@ -327,9 +327,9 @@ pub async fn install_legacy_forge(
         Some(t) => t.to_path_buf(),
         None => version_dir(root, &id),
     };
-    tokio::fs::create_dir_all(&vdir).await?;
+    crate::io::create_dir_all(&vdir).await?;
     let json_path = vdir.join(format!("{id}.json"));
-    tokio::fs::write(&json_path, serde_json::to_string_pretty(&mirrored)?).await?;
+    crate::io::write(&json_path, serde_json::to_string_pretty(&mirrored)?).await?;
 
     let version_json = if let Some(t) = target_dir {
         swap_loader_json_in_place(t, mc_version, &id).await?;
@@ -338,7 +338,7 @@ pub async fn install_legacy_forge(
         json_path
     };
 
-    let _ = tokio::fs::remove_dir_all(&temp).await;
+    let _ = crate::io::remove_dir_all(&temp).await;
 
     Ok(InstalledVersion {
         id,
@@ -365,7 +365,7 @@ pub async fn read_vanilla_launch_args(
     } else {
         vanilla_path
     };
-    let text = tokio::fs::read_to_string(&path).await.map_err(|e| {
+    let text = crate::io::read_to_string(&path).await.map_err(|e| {
         MdtError::IoError(e).context(format!("vanilla version JSON not found at {}", path.display()))
     })?;
     let v: serde_json::Value = serde_json::from_str(&text)?;
@@ -376,12 +376,17 @@ pub async fn read_vanilla_launch_args(
 
 #[cfg(test)]
 mod tests {
+    #![cfg_attr(not(feature = "tokio"), allow(dead_code, unused_imports))]
     use super::*;
-    use crate::customize::{HttpDownloader, StderrReporter};
+    use crate::customize::StderrReporter;
+    #[cfg(feature = "tokio")]
+    use crate::customize::HttpDownloader;
     use sha1::{Digest, Sha1};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "tokio")]
     use wiremock::matchers::{method, path};
+#[cfg(feature = "tokio")]
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -391,11 +396,13 @@ mod tests {
         std::env::temp_dir().join(format!("mdt-vjson-{tag}-{}-{n}", std::process::id()))
     }
 
+#[cfg(feature = "tokio")]
     fn test_client() -> HttpDownloader {
         HttpDownloader::new(reqwest::Client::builder().no_proxy().build().unwrap())
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn download_library_copies_from_modloader_cache_without_network() {
         let root = unique_dir("root");
         let reg_dir = unique_dir("registry");
@@ -436,7 +443,8 @@ mod tests {
         std::fs::remove_dir_all(&reg_dir).ok();
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn download_library_rejects_corrupted_cache() {
         let root = unique_dir("root");
         let reg_dir = unique_dir("registry");
@@ -475,7 +483,8 @@ mod tests {
         std::fs::remove_dir_all(&reg_dir).ok();
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn download_library_downloads_and_verifies_via_mock() {
         let server = MockServer::start().await;
         let content = b"fake-loader-jar".to_vec();
@@ -523,7 +532,8 @@ mod tests {
         std::fs::remove_dir_all(&reg_dir).ok();
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn download_library_rejects_checksum_mismatch() {
         let server = MockServer::start().await;
         let good = b"correct-bytes".to_vec();
@@ -566,7 +576,8 @@ mod tests {
         std::fs::remove_dir_all(&reg_dir).ok();
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn fetch_profile_json_falls_back_between_candidates() {
         let server = MockServer::start().await;
         let profile = r#"{"id":"x","libraries":[]}"#;
@@ -591,7 +602,8 @@ mod tests {
         assert_eq!(text, profile);
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn swap_loader_json_in_place_moves_loader_and_backs_up_vanilla() {
         let dir = unique_dir("swap");
         std::fs::create_dir_all(&dir).unwrap();
@@ -618,7 +630,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn swap_loader_json_in_place_preserves_existing_vanilla_backup() {
         let dir = unique_dir("swap-keep-backup");
         std::fs::create_dir_all(&dir).unwrap();
@@ -653,7 +666,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn read_vanilla_launch_args_prefers_mcvanila_backup() {
         let root = unique_dir("launch-args");
         let mc_version = "1.12.2";

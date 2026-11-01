@@ -36,7 +36,7 @@ pub async fn install_via_official_installer(
     let java = detect_java().await?;
     run_java_installer(&java, &installer_jar, root_dir).await?;
 
-    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    let _ = crate::io::remove_dir_all(&temp_dir).await;
     Ok(())
 }
 
@@ -50,7 +50,7 @@ pub async fn run_java_installer(
     let installer = installer.to_path_buf();
     let root = root_dir.to_path_buf();
 
-    tokio::task::spawn_blocking(move || -> Result<(), MdtError> {
+    crate::io::spawn_blocking(move || -> Result<(), MdtError> {
         let output = std::process::Command::new(&java)
             .arg("-jar")
             .arg(&installer)

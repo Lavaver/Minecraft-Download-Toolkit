@@ -189,7 +189,7 @@ pub async fn detect_java() -> Result<PathBuf, MdtError> {
     // Fall back to PATH (`java -version` is a blocking probe, so run it off the runtime).
     let exe = if cfg!(windows) { "java.exe" } else { "java" };
     let exe_name = exe.to_string();
-    let found = tokio::task::spawn_blocking(move || {
+    let found = crate::io::spawn_blocking(move || {
         std::process::Command::new(&exe_name).arg("-version").output().is_ok()
     })
     .await?;
@@ -250,7 +250,7 @@ pub async fn download_to_file_from_candidates(
             Ok(()) => return Ok(()),
             Err(e) => {
                 eprintln!("[mdt] download_to_file: {url} failed, trying next: {e}");
-                let _ = tokio::fs::remove_file(dest).await;
+                let _ = crate::io::remove_file(dest).await;
                 last_err = Some(e);
             }
         }
@@ -289,8 +289,8 @@ pub async fn download_artifact_verified(
                 return copy_file(&cached, dest).await;
             }
 
-            let _ = tokio::fs::remove_file(&cached).await;
-            let _ = tokio::fs::remove_file(&cached_checksum).await;
+            let _ = crate::io::remove_file(&cached).await;
+            let _ = crate::io::remove_file(&cached_checksum).await;
 
             // Download, verifying against the authoritative Maven checksum when reachable.
             let authoritative = fetch_checksum(downloader, upstream_url, mirror, urls).await;
@@ -306,7 +306,7 @@ pub async fn download_artifact_verified(
             // Persist the hash (authoritative, or a computed SHA-1) for offline verification.
             let hash = authoritative.or_else(|| compute_file_hash::<Sha1>(&cached));
             if let Some(h) = hash {
-                tokio::fs::write(&cached_checksum, format!("{h}\n")).await?;
+                crate::io::write(&cached_checksum, format!("{h}\n")).await?;
             }
             copy_file(&cached, dest).await
         }
@@ -361,12 +361,12 @@ async fn download_verified(
                 actual: actual.unwrap_or_else(|| "<unreadable>".to_string()),
             });
         }
-        tokio::fs::rename(&tmp, dest).await?;
+        crate::io::rename(&tmp, dest).await?;
         Ok::<_, MdtError>(())
     }
     .await;
     if result.is_err() {
-        let _ = tokio::fs::remove_file(&tmp).await;
+        let _ = crate::io::remove_file(&tmp).await;
     }
     result
 }
@@ -447,7 +447,7 @@ fn compute_file_hash<D: Digest>(path: &Path) -> Option<String> {
 pub async fn unzip_jar(src: &Path, dest: &Path) -> Result<(), MdtError> {
     let src = src.to_path_buf();
     let dest = dest.to_path_buf();
-    tokio::task::spawn_blocking(move || -> Result<(), MdtError> {
+    crate::io::spawn_blocking(move || -> Result<(), MdtError> {
         std::fs::create_dir_all(&dest)?;
         let file = std::fs::File::open(&src)?;
         let mut archive = zip::ZipArchive::new(file)?;
@@ -481,7 +481,7 @@ pub async fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<(), MdtError>
     eprintln!("[mdt] copy_dir_recursive: {} -> {}", src.display(), dest.display());
     let src = src.to_path_buf();
     let dest = dest.to_path_buf();
-    let result = tokio::task::spawn_blocking(move || copy_dir_sync(&src, &dest)).await?;
+    let result = crate::io::spawn_blocking(move || copy_dir_sync(&src, &dest)).await?;
     eprintln!("[mdt] copy_dir_recursive: done");
     result
 }
@@ -506,9 +506,9 @@ fn copy_dir_sync(src: &Path, dest: &Path) -> Result<(), MdtError> {
 /// Ensure a directory exists and is empty (used for temporary directories).
 pub async fn ensure_empty_dir(path: &Path) -> Result<(), MdtError> {
     if path.exists() {
-        tokio::fs::remove_dir_all(path).await?;
+        crate::io::remove_dir_all(path).await?;
     }
-    tokio::fs::create_dir_all(path).await?;
+    crate::io::create_dir_all(path).await?;
     Ok(())
 }
 
@@ -547,14 +547,14 @@ pub async fn relocate_method_a(
     let json_name = format!("{src_id}.json");
     let jar_name = format!("{src_id}.jar");
 
-    tokio::fs::create_dir_all(target_dir).await?;
+    crate::io::create_dir_all(target_dir).await?;
     let dst_json = target_dir.join(&json_name);
-    tokio::fs::copy(src_dir.join(&json_name), &dst_json).await?;
+    crate::io::copy(src_dir.join(&json_name), &dst_json).await?;
 
     let src_jar = src_dir.join(&jar_name);
     let jar = if src_jar.exists() {
         let dst_jar = target_dir.join(&jar_name);
-        tokio::fs::copy(&src_jar, &dst_jar).await?;
+        crate::io::copy(&src_jar, &dst_jar).await?;
         Some(dst_jar)
     } else {
         None
@@ -582,7 +582,7 @@ pub(crate) fn version_json_path(dir: &Path) -> Result<PathBuf, MdtError> {
 /// Fails fast with [`MdtError::InvalidManifest`] if the JSON is missing or malformed.
 pub(crate) async fn read_vanilla_version_id(dir: &Path) -> Result<String, MdtError> {
     let path = version_json_path(dir)?;
-    let text = tokio::fs::read_to_string(&path).await.map_err(|e| {
+    let text = crate::io::read_to_string(&path).await.map_err(|e| {
         MdtError::InvalidManifest(format!("cannot read version JSON at {}: {e}", path.display()))
     })?;
     let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
@@ -603,6 +603,7 @@ pub(crate) async fn read_vanilla_version_id(dir: &Path) -> Result<String, MdtErr
 
 #[cfg(test)]
 mod tests {
+    #![cfg_attr(not(feature = "tokio"), allow(dead_code, unused_imports))]
     use super::*;
     use md5::Md5;
     use sha1::{Digest, Sha1};
@@ -673,7 +674,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn read_vanilla_version_id_reads_id_field() {
         let dir = temp_dir("vvid");
         std::fs::create_dir_all(&dir).unwrap();
@@ -686,7 +688,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn read_vanilla_version_id_prefers_inherits_from() {
         let dir = temp_dir("vvid-inherits");
         std::fs::create_dir_all(&dir).unwrap();
@@ -703,7 +706,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[tokio::test]
+    #[cfg(feature = "tokio")]
+#[tokio::test]
     async fn read_vanilla_version_id_fails_fast_on_missing_json() {
         let dir = temp_dir("vvid-missing");
         std::fs::create_dir_all(&dir).unwrap();
