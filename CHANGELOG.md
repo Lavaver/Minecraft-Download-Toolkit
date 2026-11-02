@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.6.10] | Minimal builds & graceful bare-engine errors
+
+- **`minimal` feature** — if you want to use MDT in a resource-constrained embedded environment,
+  the minimal subset is an excellent choice. It contains only an extremely streamlined core-engine
+  experience: the `asset`, `registry`, `virtual_dir`, and `dual_loader` modules are stripped,
+  `install_modloader` / `full_install` / `setup_dual_loader` are disabled, and native extraction in
+  the download pipeline is skipped. In exchange, you implement the environment-specific pieces
+  yourself — for example, inject a custom `Downloader` via `.downloader()`.
+
+- **`MdtError::MissingDownloader`** — `MdtClientBuilder::build()` now returns this error instead of
+  panicking when neither `tokio` nor `blocking` is enabled and no custom `Downloader` was provided.
+
 ## [0.6.9] | Blocking mode & three transport forms
 
 - **Synchronous `BlockingClient`** — turn on the `blocking` feature and call the same API from a

@@ -25,7 +25,7 @@ fn client(root: &std::path::Path) -> MdtClient {
         .unwrap()
 }
 
-#[cfg(feature = "tokio")]
+#[cfg(all(feature = "tokio", not(feature = "minimal")))]
 #[tokio::test]
 async fn install_modloader_fails_fast_when_version_json_is_missing() {
     let root = unique_dir("root");
@@ -42,7 +42,7 @@ async fn install_modloader_fails_fast_when_version_json_is_missing() {
     std::fs::remove_dir_all(&vanilla_dir).ok();
 }
 
-#[cfg(feature = "tokio")]
+#[cfg(all(feature = "tokio", not(feature = "minimal")))]
 #[tokio::test]
 async fn install_modloader_rejects_incompatible_loader_before_network() {
     let root = unique_dir("root");

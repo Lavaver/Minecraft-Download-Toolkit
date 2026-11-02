@@ -1,7 +1,10 @@
 //! Tests for the exported declarative macros.
 
-use mdt::{download_task, full_install, version_dir, MdtClient, Mirror, ModLoader};
+use mdt::download_task;
+#[cfg(all(not(feature = "minimal"), any(feature = "tokio", feature = "blocking")))]
+use mdt::{full_install, version_dir, MdtClient, Mirror, ModLoader};
 
+#[cfg(all(not(feature = "minimal"), any(feature = "tokio", feature = "blocking")))]
 #[test]
 fn version_dir_macro_produces_isolated_path() {
     let dir = std::env::temp_dir().join("mdt-macro-vdir");
@@ -42,6 +45,7 @@ fn download_task_macro_with_size_and_extract() {
     assert_eq!(task.extract_to, Some(std::path::PathBuf::from("natives")));
 }
 
+#[cfg(all(not(feature = "minimal"), any(feature = "tokio", feature = "blocking")))]
 #[test]
 fn full_install_macro_expands_to_method_call() {
     let dir = std::env::temp_dir().join("mdt-macro-install");

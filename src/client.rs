@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(not(feature = "minimal"))]
 use crate::asset::AssetRegistry;
 use crate::customize::{Downloader, ProgressReporter, StderrReporter};
 #[cfg(feature = "tokio")]
@@ -11,12 +12,17 @@ use crate::customize::HttpDownloader;
 #[cfg(all(feature = "blocking", not(feature = "tokio")))]
 use crate::customize::UreqDownloader;
 use crate::downloader::{self, VersionJson};
+#[cfg(not(feature = "minimal"))]
 use crate::dual_loader::{self, DualLoaderInfo, DualLoaderState};
 use crate::error::MdtError;
 #[cfg(feature = "tokio")]
 use crate::http;
-use crate::installer::{self, InstallRequest, InstalledVersion};
-use crate::manifest::{self, latest_stable_loader_version, VersionEntry};
+use crate::installer;
+#[cfg(not(feature = "minimal"))]
+use crate::installer::{InstallRequest, InstalledVersion};
+use crate::manifest::{self, VersionEntry};
+#[cfg(not(feature = "minimal"))]
+use crate::manifest::latest_stable_loader_version;
 use crate::mirror::Mirror;
 use crate::modloader::ModLoader;
 use crate::urls::ManifestUrls;
@@ -160,6 +166,7 @@ impl MdtClient {
 
         // Assets: fetch the index (via the global index cache), then sync the global registry
         // cache into `assets/objects`.
+        #[cfg(not(feature = "minimal"))]
         if let Some(asset_index) = &version_json.asset_index {
             AssetRegistry::fetch_and_sync(
                 &self.root,
@@ -176,6 +183,7 @@ impl MdtClient {
         Ok(version_json)
     }
 
+    #[cfg(not(feature = "minimal"))]
     /// Install a mod loader, given an existing vanilla version directory.
     ///
     /// The Minecraft version is read from `<vanilla_dir>/<vanilla_dir-name>.json`'s `id` field,
@@ -238,6 +246,7 @@ impl MdtClient {
         installer::install_modloader(self.downloader.as_ref(), req).await
     }
 
+    #[cfg(not(feature = "minimal"))]
     /// Install a complete stack — vanilla and then a mod loader — in one call.
     ///
     /// If the vanilla version isn't on disk yet it is downloaded first; otherwise the existing
@@ -309,6 +318,7 @@ impl MdtClient {
         .await
     }
 
+    #[cfg(not(feature = "minimal"))]
     /// Set up or switch a Fabric + Quilt dual-loader instance.
     ///
     /// Operates on `version_dir` (`versions/<mc_version>`) in place, keeping the pristine vanilla
@@ -392,6 +402,7 @@ impl MdtClient {
         })
     }
 
+    #[cfg(not(feature = "minimal"))]
     /// Resolve a loader version: use `provided`, or fetch the latest stable from the manifest.
     async fn resolve_loader_version(
         &self,
@@ -420,6 +431,7 @@ impl MdtClient {
         })
     }
 
+    #[cfg(not(feature = "minimal"))]
     /// Install `loader` in place, then keep its `<mc_version>+<Loader><ver>.json` config around
     /// (the in-place install leaves it only as `<mc_version>.json`).
     async fn install_dual_loader(
@@ -434,6 +446,7 @@ impl MdtClient {
         Ok(())
     }
 
+    #[cfg(not(feature = "minimal"))]
     /// Ensure the present loader has a canonical `<mc_version>+<Loader><ver>.json` file, copying
     /// the active JSON when it doesn't (a legacy in-place install keeps the config only under
     /// `<mc_version>.json`). The loader version is read from the JSON's `libraries`, not its `id`.
@@ -459,11 +472,13 @@ impl MdtClient {
         Ok(())
     }
 
+    #[cfg(not(feature = "minimal"))]
     /// Detect the dual-loader state of `version_dir` (Vanilla / Single / Dual).
     pub fn detect_dual_loader_state(&self, version_dir: &Path) -> DualLoaderState {
         dual_loader::detect_dual_loader_state(version_dir)
     }
 
+    #[cfg(not(feature = "minimal"))]
     /// Switch the active loader context of `version_dir` to `target_loader` (Fabric or Quilt).
     ///
     /// Copies the target loader's canonical JSON over `<mc_version>.json`. The `.mcvanila` backup
@@ -582,30 +597,31 @@ impl MdtClientBuilder {
     }
 
     /// Finish building: creates the root directory and the shared HTTP client.
+    ///
+    /// # Errors
+    ///
+    /// * [`MdtError::MissingDownloader`] if the current feature configuration provides no default
+    ///   downloader (neither `tokio` nor `blocking` is enabled) and none was set via
+    ///   [`downloader`](Self::downloader).
     pub fn build(self) -> Result<MdtClient, MdtError> {
         std::fs::create_dir_all(&self.root)?;
 
         #[cfg(feature = "tokio")]
         let http = http::build_client(self.proxy.as_deref(), self.connect_timeout, self.read_timeout)?;
 
-        let downloader = self.downloader.unwrap_or_else(|| {
-            #[cfg(all(feature = "tokio", not(feature = "blocking")))]
-            {
-                return Arc::new(HttpDownloader::new(http.clone()));
-            }
-            #[cfg(all(feature = "blocking", not(feature = "tokio")))]
-            {
-                return Arc::new(UreqDownloader);
-            }
-            #[cfg(all(feature = "blocking", feature = "tokio"))]
-            {
-                return Arc::new(HttpDownloader::new(http.clone()));
-            }
-            #[cfg(not(any(feature = "blocking", feature = "tokio")))]
-            {
-                panic!("must provide a custom downloader when both `tokio` and `blocking` features are disabled");
-            }
-        });
+        let downloader: Arc<dyn Downloader> = self.downloader.map_or_else(
+            || -> Result<Arc<dyn Downloader>, MdtError> {
+                #[cfg(feature = "tokio")]
+                return Ok(Arc::new(HttpDownloader::new(http.clone())));
+
+                #[cfg(all(feature = "blocking", not(feature = "tokio")))]
+                return Ok(Arc::new(UreqDownloader));
+
+                #[cfg(not(any(feature = "blocking", feature = "tokio")))]
+                return Err(MdtError::MissingDownloader);
+            },
+            |d| Ok(d),
+        )?;
 
         Ok(MdtClient {
             #[cfg(feature = "tokio")]
@@ -632,24 +648,28 @@ impl Default for MdtClientBuilder {
 mod tests {
     use super::*;
 
+    #[cfg(any(feature = "tokio", feature = "blocking"))]
     #[test]
     fn builder_defaults_to_three_threads() {
         let client = MdtClient::builder().build().unwrap();
         assert_eq!(client.concurrency(), 3);
     }
 
+    #[cfg(any(feature = "tokio", feature = "blocking"))]
     #[test]
     fn builder_concurrency_is_clamped_to_at_least_one() {
         let client = MdtClient::builder().concurrency(0).build().unwrap();
         assert_eq!(client.concurrency(), 1);
     }
 
+    #[cfg(any(feature = "tokio", feature = "blocking"))]
     #[test]
     fn builder_concurrency_can_be_overridden() {
         let client = MdtClient::builder().concurrency(8).build().unwrap();
         assert_eq!(client.concurrency(), 8);
     }
 
+    #[cfg(any(feature = "tokio", feature = "blocking"))]
     #[test]
     fn set_concurrency_updates_at_runtime() {
         let mut client = MdtClient::builder().build().unwrap();
@@ -657,10 +677,28 @@ mod tests {
         assert_eq!(client.concurrency(), 6);
     }
 
+    #[cfg(any(feature = "tokio", feature = "blocking"))]
     #[test]
     fn set_concurrency_clamps_to_at_least_one() {
         let mut client = MdtClient::builder().build().unwrap();
         client.set_concurrency(0);
         assert_eq!(client.concurrency(), 1);
+    }
+
+    #[cfg(not(any(feature = "tokio", feature = "blocking")))]
+    #[test]
+    fn build_without_transport_returns_missing_downloader() {
+        let err = match MdtClient::builder().build() {
+            Ok(_) => panic!("expected `MissingDownloader`, but the build succeeded"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, MdtError::MissingDownloader), "got {err:?}");
+    }
+
+    #[cfg(all(feature = "minimal", any(feature = "tokio", feature = "blocking")))]
+    #[test]
+    fn minimal_client_builds_without_advanced_modules() {
+        let client = MdtClient::builder().build().unwrap();
+        assert_eq!(client.concurrency(), 3);
     }
 }

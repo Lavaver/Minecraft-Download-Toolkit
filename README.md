@@ -22,13 +22,15 @@ We've handled a lot of the behind-the-scenes work for you, hiding many of the im
 - Uninstall — revert a loader back to pure vanilla with a SHA-1 manifest comparison.
 - SHA-1 verified downloads with automatic mirror fallback when a source is slow or blocked.
 - Custom mirrors via a `providers.compile.toml` you can edit (compiled in at build time).
+- Minimal builds — the `minimal` feature strips the mod-loader, asset, and dual-loader modules,
+  leaving a compact vanilla-only core for resource-constrained environments.
 - No terminal dependencies in the core; `cli` and `tui` are opt-in features.
 
 ## Install
 
 ```toml
 [dependencies]
-mdt-minecraft = "0.6.9"
+mdt-minecraft = "0.6.10"
 ```
 
 ## Quick start
@@ -163,15 +165,43 @@ Under the hood `full_install!(client, "1.20.1", loader, "ver")` expands to
 Three transport forms, plus optional terminal extras:
 
 ```toml
-mdt-minecraft = "0.6.9"                                                       # async (tokio + reqwest) — the default
-mdt-minecraft = { version = "0.6.9", default-features = false, features = ["blocking"] }  # sync (ureq), no tokio/reqwest
-mdt-minecraft = { version = "0.6.9", default-features = false }               # bare engine: inject your own Downloader
-mdt-minecraft = { version = "0.6.9", features = ["tui"] }                     # + TUI
-mdt-minecraft = { version = "0.6.9", features = ["cli"] }                     # + CLI and TUI
+mdt-minecraft = "0.6.10"                                                      # async (tokio + reqwest) — the default
+mdt-minecraft = { version = "0.6.10", default-features = false, features = ["blocking"] }  # sync (ureq), no tokio/reqwest
+mdt-minecraft = { version = "0.6.10", default-features = false, features = ["tokio", "minimal"] }  # minimal: vanilla downloads only
+mdt-minecraft = { version = "0.6.10", default-features = false }              # bare engine: inject your own Downloader
+mdt-minecraft = { version = "0.6.10", features = ["tui"] }                    # + TUI
+mdt-minecraft = { version = "0.6.10", features = ["cli"] }                    # + CLI and TUI
 ```
 
 The `blocking` feature adds a synchronous `BlockingClient` with the same methods, and its runtime
-dependency tree contains no `tokio` or `reqwest`.
+dependency tree contains no `tokio` or `reqwest`. The `minimal` feature keeps only the
+vanilla-download pipeline (`install_vanilla`, `versions`, `uninstall_modloader`); with no transport
+feature enabled, `build()` returns `MdtError::MissingDownloader` until you inject a custom
+`Downloader`.
+
+## Minimal builds for embedded environments
+
+If you want to use MDT in a resource-constrained embedded environment, the `minimal` subset is an
+excellent choice. It contains only an extremely streamlined core-engine experience: the `asset`,
+`registry`, `virtual_dir`, and `dual_loader` modules are stripped, mod-loader installation
+(`install_modloader`, `full_install`, `setup_dual_loader`) is disabled, and native extraction in
+the download pipeline is skipped. What remains is the essential engine — version-manifest parsing,
+SHA-1 verification, concurrent task scheduling, and uninstall.
+
+Paired with `default-features = false`, a minimal build carries no `tokio`, `reqwest`, or `ureq`:
+file I/O goes through `std`, async composition through `futures`, and the whole core can run on an
+executor you supply. That is where the potential for embedded development comes from:
+
+- **Bring your own transport** — implement `Downloader` once for your platform's network stack
+  (BLE, serial, a private bus, an in-memory store), and MDT's verification and scheduling core runs
+  on top of it.
+- **Smaller code surface** — the mod-loader, asset, and dual-loader machinery is not compiled at
+  all, so your firmware only carries the code it actually uses.
+- **Tailored feedback and storage** — swap in your own `ProgressReporter` (an LED, a log sink) and
+  `RegistryCache` (flash, RAM) instead of the default stderr output and filesystem cache.
+
+Note that `minimal` still targets `std` (it is not `no_std`), and it deliberately leaves the
+environment-specific pieces — transport, storage, and reporting — to you.
 
 ## Docs
 

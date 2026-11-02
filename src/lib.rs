@@ -92,6 +92,9 @@
 //! mdt-minecraft = { version = "0.6", features = ["blocking"] }
 //! ```
 
+#[cfg(all(feature = "blocking", feature = "minimal"))]
+compile_error!("Synchronous, blocking usage is not allowed in the minimal subset. Please make sure you have disabled the `blocking` feature, and enable `tokio` feature.");
+
 mod client;
 mod customize;
 mod error;
@@ -100,18 +103,22 @@ mod http;
 mod io;
 mod macros;
 
+#[cfg(not(feature = "minimal"))]
 pub mod asset;
-#[cfg(feature = "blocking")]
+#[cfg(all(feature = "blocking", not(feature = "minimal")))]
 pub mod blocking;
 pub mod downloader;
+#[cfg(not(feature = "minimal"))]
 pub mod dual_loader;
 pub mod installer;
 pub mod manifest;
 pub mod mc_version;
 pub mod mirror;
 pub mod modloader;
+#[cfg(not(feature = "minimal"))]
 pub mod registry;
 pub mod urls;
+#[cfg(not(feature = "minimal"))]
 pub mod virtual_dir;
 
 #[cfg(feature = "cli")]
@@ -120,8 +127,9 @@ pub mod cli;
 #[cfg(feature = "tui")]
 pub mod tui;
 
+#[cfg(not(feature = "minimal"))]
 pub use asset::AssetRegistry;
-#[cfg(feature = "blocking")]
+#[cfg(all(feature = "blocking", not(feature = "minimal")))]
 pub use blocking::{BlockingClient, BlockingClientBuilder};
 pub use client::{MdtClient, MdtClientBuilder};
 pub use customize::{
@@ -133,8 +141,10 @@ pub use customize::HttpDownloader;
 #[cfg(feature = "blocking")]
 pub use customize::UreqDownloader;
 pub use downloader::{AssetIndex, AssetObject, DownloadTask, VersionJson};
+#[cfg(not(feature = "minimal"))]
 pub use dual_loader::{DualLoaderInfo, DualLoaderState};
 pub use error::MdtError;
+#[cfg(not(feature = "minimal"))]
 pub use installer::{InstallMethod, InstallRequest, InstalledVersion};
 pub use manifest::{
     FabricVersionsList, ForgeVersionsList, LatestMinecraftVersion, LiteLoaderVersionEntry,
@@ -146,4 +156,5 @@ pub use mc_version::McVersion;
 pub use mirror::Mirror;
 pub use modloader::ModLoader;
 pub use urls::ManifestUrls;
+#[cfg(not(feature = "minimal"))]
 pub use virtual_dir::{mount_all, VirtualDir};

@@ -1,5 +1,11 @@
 # 更新日志
 
+## [0.6.10] | 极简构建与纯引擎错误
+
+- **`minimal` feature**：如果你想要在环境受限的嵌入式开发中使用 MDT，那么只使用最小子集会是你不错的绝佳选择。最小子集仅包含一套极度精简化的核心引擎体验——`asset`、`registry`、`virtual_dir` 与 `dual_loader` 模块被剥离，`install_modloader` / `full_install` / `setup_dual_loader` 被禁用，下载管线中的原生库解压被跳过。这也意味着你需要自行实现一套适用于嵌入式受限环境的特定功能，例如通过 `.downloader()` 注入自定义 `Downloader`。
+
+- **`MdtError::MissingDownloader`**：当 `tokio` 与 `blocking` 均未开启、且没有注入自定义 `Downloader` 时，`MdtClientBuilder::build()` 现在返回该错误，而不再 panic。
+
 ## [0.6.9] | 阻塞模式与三种传输形态
 
 - **同步 `BlockingClient`**：开启 `blocking` 即可从普通 `std::thread` 调用同名 API，无需任何异步运行时。它用 `futures::executor::block_on` 驱动内核，并在编译期把 `tokio::fs` → `std::fs`、`tokio::time` → `std::thread`（内部 I/O shim）。

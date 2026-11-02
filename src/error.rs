@@ -71,6 +71,11 @@ pub enum MdtError {
     #[error("Java runtime not found: install Java 8+ or 17+ and retry")]
     JavaNotFound,
 
+    /// No default Downloader is available in the current feature configuration.
+    /// A custom Downloader must be provided via `.downloader()`.
+    #[error("no default downloader available; provide a custom one when both `tokio` and `blocking` are disabled")]
+    MissingDownloader,
+
     /// A downloaded file failed its SHA-1 integrity check.
     #[error("checksum mismatch for {path}: expected {expected}, got {actual}")]
     ChecksumMismatch {
@@ -130,6 +135,7 @@ impl MdtError {
     }
 }
 
+#[cfg(any(feature = "tokio", feature = "blocking", not(feature = "minimal")))]
 /// Whether an I/O error indicates the disk is full.
 ///
 /// Windows reports `ERROR_HANDLE_DISK_FULL` (39) or `ERROR_DISK_FULL` (112); POSIX reports
@@ -147,6 +153,7 @@ pub(crate) fn is_disk_full(e: &std::io::Error) -> bool {
     }
 }
 
+#[cfg(any(feature = "tokio", feature = "blocking", not(feature = "minimal")))]
 /// Convert an I/O error into an [`MdtError`], promoting disk-full errors to [`MdtError::DiskFull`].
 pub(crate) fn io_error(e: std::io::Error, context: impl Into<String>) -> MdtError {
     let context = context.into();
@@ -191,6 +198,7 @@ mod tests {
         assert!(s.contains("https://a") && s.contains("https://b"), "{s}");
     }
 
+    #[cfg(any(feature = "tokio", feature = "blocking", not(feature = "minimal")))]
     #[test]
     fn is_disk_full_detects_platform_codes() {
         let code39 = std::io::Error::from_raw_os_error(39);

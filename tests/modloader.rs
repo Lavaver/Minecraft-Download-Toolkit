@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+#[cfg(not(feature = "minimal"))]
 use mdt::installer::{
     apply_mirror_to_json, installer_version_id, library_path_from_name, loader_version_id,
     maven_artifact_path, GeneratedLibrary, GeneratedVersionJson,
@@ -62,6 +63,7 @@ fn test_mc_version_parse() {
     assert!(McVersion::parse("26.3").unwrap() > McVersion::parse("1.21.1").unwrap());
 }
 
+#[cfg(not(feature = "minimal"))]
 #[test]
 fn test_loader_version_id() {
     assert_eq!(
@@ -86,6 +88,7 @@ fn test_loader_version_id() {
     );
 }
 
+#[cfg(not(feature = "minimal"))]
 #[test]
 fn test_installer_version_id() {
     assert_eq!(
@@ -98,6 +101,7 @@ fn test_installer_version_id() {
     );
 }
 
+#[cfg(not(feature = "minimal"))]
 #[test]
 fn test_maven_artifact_path() {
     assert_eq!(
@@ -110,6 +114,7 @@ fn test_maven_artifact_path() {
     );
 }
 
+#[cfg(not(feature = "minimal"))]
 #[test]
 fn test_library_path_from_name() {
     assert_eq!(
@@ -188,6 +193,7 @@ fn test_apply_maven_mirror() {
     );
 }
 
+#[cfg(not(feature = "minimal"))]
 #[test]
 fn test_generated_library_maven() {
     let lib = GeneratedLibrary::maven("net.fabricmc:fabric-loader:0.15.11", "https://maven.fabricmc.net/").unwrap();
@@ -248,6 +254,7 @@ fn test_loader_versions_forge_strips_mc_prefix() {
     assert_eq!(versions, vec!["47.2.0", "47.2.1"]);
 }
 
+#[cfg(not(feature = "minimal"))]
 #[test]
 fn test_apply_mirror_to_json() {
     let urls = ManifestUrls::new(&Mirror::BMCLAPI);
@@ -298,6 +305,7 @@ fn test_provider_name_resolves_builtin_name() {
     assert_eq!(Mirror::Custom("anything".to_string()).other(), Mirror::default());
 }
 
+#[cfg(not(feature = "minimal"))]
 #[test]
 fn test_generated_version_json_serialization() {
     let json = GeneratedVersionJson {

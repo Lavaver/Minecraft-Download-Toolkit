@@ -3,7 +3,7 @@ members = ["mdt-macros"]
 
 [package]
 name = "mdt-minecraft"
-version = "0.6.9"
+version = "0.6.10"
 edition = "2021"
 rust-version = "1.85.0"
 description = "Minecraft Download Toolkit - an ergonomic, low-level library for downloading and installing Minecraft versions and mod loaders."
@@ -22,6 +22,7 @@ name = "mdt"
 default = ["tokio"]
 tokio = ["dep:tokio", "dep:reqwest"]
 blocking = ["dep:ureq"]
+minimal = []
 cli = ["tui", "dep:clap"]
 tui = ["dep:crossterm", "dep:ratatui"]
 

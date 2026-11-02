@@ -13,28 +13,44 @@
 //! [`loader_version_id`]). Vanilla `versions/<mc_version>` is never touched, so a broken loader
 //! can't corrupt the base game.
 
+#[cfg(not(feature = "minimal"))]
 mod fabric;
+#[cfg(not(feature = "minimal"))]
 mod forge;
+#[cfg(not(feature = "minimal"))]
 mod installer;
+#[cfg(not(feature = "minimal"))]
 mod liteloader;
 mod mcr;
+#[cfg(not(feature = "minimal"))]
 mod neoforge;
+#[cfg(not(feature = "minimal"))]
 mod quilt;
 mod uninstall;
+#[cfg(not(feature = "minimal"))]
 mod version_json;
 
+#[cfg(not(feature = "minimal"))]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+#[cfg(not(feature = "minimal"))]
 use md5::Md5;
+#[cfg(not(feature = "minimal"))]
 use sha1::{Digest, Sha1};
+#[cfg(not(feature = "minimal"))]
 use sha2::Sha256;
 
+#[cfg(not(feature = "minimal"))]
 use crate::customize::{Downloader, ProgressReporter};
 use crate::error::MdtError;
+#[cfg(not(feature = "minimal"))]
 use crate::mirror::Mirror;
+#[cfg(not(feature = "minimal"))]
 use crate::modloader::ModLoader;
+#[cfg(not(feature = "minimal"))]
 use crate::urls::ManifestUrls;
+#[cfg(not(feature = "minimal"))]
 use crate::virtual_dir::VirtualDir;
 
 pub use mcr::{
@@ -42,11 +58,13 @@ pub use mcr::{
     ScanResult,
 };
 pub use uninstall::uninstall_modloader;
+#[cfg(not(feature = "minimal"))]
 pub use version_json::{
     apply_mirror_to_json, GeneratedArtifact, GeneratedLibrary, GeneratedLibraryDownloads,
     GeneratedVersionJson,
 };
 
+#[cfg(not(feature = "minimal"))]
 /// How a loader was installed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallMethod {
@@ -56,6 +74,7 @@ pub enum InstallMethod {
     ManualUnpack,
 }
 
+#[cfg(not(feature = "minimal"))]
 impl std::fmt::Display for InstallMethod {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -65,6 +84,7 @@ impl std::fmt::Display for InstallMethod {
     }
 }
 
+#[cfg(not(feature = "minimal"))]
 /// A complete mod-loader installation request.
 #[derive(Clone)]
 pub struct InstallRequest {
@@ -85,6 +105,7 @@ pub struct InstallRequest {
     pub reporter: std::sync::Arc<dyn ProgressReporter>,
 }
 
+#[cfg(not(feature = "minimal"))]
 /// The result of installing a mod loader.
 #[derive(Debug, Clone)]
 pub struct InstalledVersion {
@@ -98,6 +119,7 @@ pub struct InstalledVersion {
     pub jar: Option<PathBuf>,
 }
 
+#[cfg(not(feature = "minimal"))]
 /// Install a mod loader, dispatching to the per-loader implementation.
 pub async fn install_modloader(
     downloader: &dyn Downloader,
@@ -122,6 +144,7 @@ pub async fn install_modloader(
 
 // ===== shared helpers =====
 
+#[cfg(not(feature = "minimal"))]
 /// Compute the isolated version ID for Method B: `[mc_version]+[Loader][LoaderVersion]`.
 ///
 /// For example `1.16.5+Fabric0.20.0` or `1.20.1+Forge47.2.0`. This ID is used as the
@@ -132,6 +155,7 @@ pub fn loader_version_id(mc_version: &str, loader: ModLoader, loader_version: &s
     format!("{mc_version}+{}{}", loader.display_name(), loader_version)
 }
 
+#[cfg(not(feature = "minimal"))]
 /// Compute the version ID produced by the official installer (Method A: Forge / NeoForge).
 ///
 /// These IDs must match what the official installer writes on disk (e.g.
@@ -145,6 +169,7 @@ pub fn installer_version_id(mc_version: &str, loader: ModLoader, loader_version:
     }
 }
 
+#[cfg(not(feature = "minimal"))]
 /// Convert a Maven coordinate into a repository-relative path.
 ///
 /// `classifier` (optional) yields names such as `forge-1.20.1-47.2.0-installer.jar`.
@@ -163,6 +188,7 @@ pub fn maven_artifact_path(
     format!("{group_path}/{artifact}/{version}/{filename}")
 }
 
+#[cfg(not(feature = "minimal"))]
 /// Derive a Maven repository-relative path from a `group:artifact:version` coordinate.
 pub fn library_path_from_name(name: &str) -> Result<String, MdtError> {
     let parts: Vec<&str> = name.split(':').collect();
@@ -174,6 +200,7 @@ pub fn library_path_from_name(name: &str) -> Result<String, MdtError> {
     Ok(maven_artifact_path(parts[0], parts[1], parts[2], None))
 }
 
+#[cfg(not(feature = "minimal"))]
 /// Detect a local Java runtime, returning the path to its executable.
 pub async fn detect_java() -> Result<PathBuf, MdtError> {
     // Fast path: JAVA_HOME.
@@ -201,6 +228,7 @@ pub async fn detect_java() -> Result<PathBuf, MdtError> {
     }
 }
 
+#[cfg(not(feature = "minimal"))]
 /// Stream a URL to a file without checksum verification (for loader installer JARs).
 pub async fn download_to_file(
     downloader: &dyn Downloader,
@@ -211,6 +239,7 @@ pub async fn download_to_file(
     downloader.download(url, dest).await
 }
 
+#[cfg(not(feature = "minimal"))]
 /// Deduplicate a list of URL candidates, preserving order and dropping empty entries.
 pub fn dedup_urls(candidates: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -222,6 +251,7 @@ pub fn dedup_urls(candidates: &[String]) -> Vec<String> {
     out
 }
 
+#[cfg(not(feature = "minimal"))]
 /// Download `upstream_url` to `dest`, trying the mirror first and the upstream (official) source
 /// as a fallback. This is the mirror-first, official-as-backup policy applied to every loader
 /// download, so a stalled or 403ing mirror can never hang or kill the install.
@@ -237,6 +267,7 @@ pub async fn download_maven_fallback(
     download_to_file_from_candidates(downloader, &candidates, dest).await
 }
 
+#[cfg(not(feature = "minimal"))]
 /// Download `dest` from the first candidate URL that succeeds, removing any partial file between
 /// attempts.
 pub async fn download_to_file_from_candidates(
@@ -260,11 +291,13 @@ pub async fn download_to_file_from_candidates(
     }))
 }
 
+#[cfg(not(feature = "minimal"))]
 /// Mount `src` at `dst` using the cheapest link available (hardlink > symlink > copy).
 pub async fn copy_file(src: &Path, dst: &Path) -> Result<(), MdtError> {
     VirtualDir::new(src, dst).mount().await
 }
 
+#[cfg(not(feature = "minimal"))]
 /// Download a Maven artifact with checksum verification and global-registry caching.
 ///
 /// When `cache_dir` is set, the artifact is cached under `cache_dir/rel_path` with a persisted
@@ -317,6 +350,7 @@ pub async fn download_artifact_verified(
     }
 }
 
+#[cfg(not(feature = "minimal"))]
 /// Fetch a Maven checksum sidecar (`.sha1`, then `.sha256`, then `.md5`), mirror-first.
 async fn fetch_checksum(
     downloader: &dyn Downloader,
@@ -341,6 +375,7 @@ async fn fetch_checksum(
     None
 }
 
+#[cfg(not(feature = "minimal"))]
 /// Download `url` to `dest` and verify its checksum against `expected` before moving it into place.
 async fn download_verified(
     downloader: &dyn Downloader,
@@ -371,6 +406,7 @@ async fn download_verified(
     result
 }
 
+#[cfg(not(feature = "minimal"))]
 /// A checksum algorithm, inferred from a hex digest's length.
 #[derive(Clone, Copy)]
 enum ChecksumAlgo {
@@ -379,6 +415,7 @@ enum ChecksumAlgo {
     Md5,
 }
 
+#[cfg(not(feature = "minimal"))]
 impl ChecksumAlgo {
     fn from_hash(hash: &str) -> Option<Self> {
         if !is_hex(hash) {
@@ -393,6 +430,7 @@ impl ChecksumAlgo {
     }
 }
 
+#[cfg(not(feature = "minimal"))]
 /// Compute `path`'s checksum with the given algorithm, or `None` on any I/O error.
 fn compute_hash_for(path: &Path, algo: Option<ChecksumAlgo>) -> Option<String> {
     match algo {
@@ -403,6 +441,7 @@ fn compute_hash_for(path: &Path, algo: Option<ChecksumAlgo>) -> Option<String> {
     }
 }
 
+#[cfg(not(feature = "minimal"))]
 /// True if `path`'s checksum equals `expected` (when `expected` is a valid digest).
 fn file_matches(path: &Path, expected: Option<&str>) -> bool {
     let Some(hash) = expected else {
@@ -411,6 +450,7 @@ fn file_matches(path: &Path, expected: Option<&str>) -> bool {
     compute_hash_for(path, ChecksumAlgo::from_hash(hash)).is_some_and(|actual| actual == hash)
 }
 
+#[cfg(not(feature = "minimal"))]
 /// Read a `.checksum` sidecar into a normalized hash, or `None` if absent/invalid.
 fn read_checksum_sidecar(path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
@@ -422,11 +462,13 @@ fn read_checksum_sidecar(path: &Path) -> Option<String> {
     }
 }
 
+#[cfg(not(feature = "minimal"))]
 /// A hex digest string (32/40/64 hex characters).
 fn is_hex(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+#[cfg(not(feature = "minimal"))]
 /// Compute a file's digest with the given algorithm, or `None` on any I/O error.
 fn compute_file_hash<D: Digest>(path: &Path) -> Option<String> {
     let mut file = std::fs::File::open(path).ok()?;
@@ -442,6 +484,7 @@ fn compute_file_hash<D: Digest>(path: &Path) -> Option<String> {
     Some(hex::encode(hasher.finalize()))
 }
 
+#[cfg(not(feature = "minimal"))]
 /// Extract a JAR (ZIP) to a directory, skipping directories and `META-INF/`, with zip-slip
 /// protection.
 pub async fn unzip_jar(src: &Path, dest: &Path) -> Result<(), MdtError> {
@@ -476,6 +519,7 @@ pub async fn unzip_jar(src: &Path, dest: &Path) -> Result<(), MdtError> {
     .await?
 }
 
+#[cfg(not(feature = "minimal"))]
 /// Recursively copy a directory (used to flatten an installer's `maven/` into `libraries/`).
 pub async fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<(), MdtError> {
     eprintln!("[mdt] copy_dir_recursive: {} -> {}", src.display(), dest.display());
@@ -486,6 +530,7 @@ pub async fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<(), MdtError>
     result
 }
 
+#[cfg(not(feature = "minimal"))]
 fn copy_dir_sync(src: &Path, dest: &Path) -> Result<(), MdtError> {
     std::fs::create_dir_all(dest)?;
     for entry in std::fs::read_dir(src)? {
@@ -503,6 +548,7 @@ fn copy_dir_sync(src: &Path, dest: &Path) -> Result<(), MdtError> {
     Ok(())
 }
 
+#[cfg(not(feature = "minimal"))]
 /// Ensure a directory exists and is empty (used for temporary directories).
 pub async fn ensure_empty_dir(path: &Path) -> Result<(), MdtError> {
     if path.exists() {
@@ -512,18 +558,21 @@ pub async fn ensure_empty_dir(path: &Path) -> Result<(), MdtError> {
     Ok(())
 }
 
+#[cfg(not(feature = "minimal"))]
 /// The version directory: `.minecraft/versions/<id>`.
 #[must_use]
 pub fn version_dir(root: &Path, id: &str) -> PathBuf {
     root.join("versions").join(id)
 }
 
+#[cfg(not(feature = "minimal"))]
 /// The global libraries directory: `.minecraft/libraries`.
 #[must_use]
 pub fn libraries_dir(root: &Path) -> PathBuf {
     root.join("libraries")
 }
 
+#[cfg(not(feature = "minimal"))]
 /// Resolve the directory a loader JSON should be written into.
 ///
 /// In-place installs ([`InstallRequest::target_dir`] set) write into that directory; otherwise the
@@ -534,6 +583,7 @@ pub(crate) fn target_version_dir(req: &InstallRequest, id: &str) -> PathBuf {
         .unwrap_or_else(|| version_dir(&req.root_dir, id))
 }
 
+#[cfg(not(feature = "minimal"))]
 /// Copy a Method A install's version JSON (and core JAR, if produced) into `target_dir`.
 ///
 /// Method A always writes into the official installer's isolated `versions/<id>` directory; for an
@@ -605,20 +655,25 @@ pub(crate) async fn read_vanilla_version_id(dir: &Path) -> Result<String, MdtErr
 mod tests {
     #![cfg_attr(not(feature = "tokio"), allow(dead_code, unused_imports))]
     use super::*;
+    #[cfg(not(feature = "minimal"))]
     use md5::Md5;
+    #[cfg(not(feature = "minimal"))]
     use sha1::{Digest, Sha1};
+    #[cfg(not(feature = "minimal"))]
     use sha2::Sha256;
 
     fn temp_dir(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("mdt-installer-mod-{tag}-{}", std::process::id()))
     }
 
+    #[cfg(not(feature = "minimal"))]
     #[test]
     fn dedup_urls_removes_duplicates_and_empties() {
         let urls = vec!["a".to_string(), "".to_string(), "b".to_string(), "a".to_string()];
         assert_eq!(dedup_urls(&urls), vec!["a".to_string(), "b".to_string()]);
     }
 
+    #[cfg(not(feature = "minimal"))]
     #[test]
     fn checksum_algo_infers_algorithm_from_length() {
         assert!(matches!(ChecksumAlgo::from_hash(&"a".repeat(40)), Some(ChecksumAlgo::Sha1)));
@@ -628,6 +683,7 @@ mod tests {
         assert!(ChecksumAlgo::from_hash("").is_none());
     }
 
+    #[cfg(not(feature = "minimal"))]
     #[test]
     fn is_hex_only_accepts_hex_digits() {
         assert!(is_hex("0123456789abcdef"));
@@ -635,6 +691,7 @@ mod tests {
         assert!(!is_hex(""));
     }
 
+    #[cfg(not(feature = "minimal"))]
     #[test]
     fn file_matches_verifies_sha1_sha256_and_md5() {
         let dir = temp_dir("matches");
@@ -655,6 +712,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(not(feature = "minimal"))]
     #[test]
     fn read_checksum_sidecar_normalizes_and_validates() {
         let dir = temp_dir("sidecar");

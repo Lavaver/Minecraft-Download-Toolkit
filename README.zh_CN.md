@@ -24,13 +24,14 @@ MDT 是一个帮你填满 `.minecraft` 目录的小库——原版版本、模�
 - 卸载——通过 SHA-1 清单比对，把加载器还原回纯净原版。
 - SHA-1 校验下载，源站慢或被墙时自动切换镜像。
 - 通过可编辑的 `providers.compile.toml` 自定义镜像（编译期内置）。
+- 极简构建——`minimal` feature 会剥离模组加载器、资源与双加载器模块，为资源受限的环境留下一个紧凑的原版专用核心。
 - 核心库零终端依赖；`cli` 和 `tui` 是可选 feature。
 
 ## 安装
 
 ```toml
 [dependencies]
-mdt-minecraft = "0.6.9"
+mdt-minecraft = "0.6.10"
 ```
 
 ## 快速上手
@@ -159,14 +160,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 三种传输形态，外加可选的终端扩展：
 
 ```toml
-mdt-minecraft = "0.6.9"                                                       # 异步（tokio + reqwest）——默认
-mdt-minecraft = { version = "0.6.9", default-features = false, features = ["blocking"] }  # 同步（ureq），无 tokio/reqwest
-mdt-minecraft = { version = "0.6.9", default-features = false }               # 纯引擎：自行注入 Downloader
-mdt-minecraft = { version = "0.6.9", features = ["tui"] }                     # + TUI
-mdt-minecraft = { version = "0.6.9", features = ["cli"] }                     # + CLI 和 TUI
+mdt-minecraft = "0.6.10"                                                      # 异步（tokio + reqwest）——默认
+mdt-minecraft = { version = "0.6.10", default-features = false, features = ["blocking"] }  # 同步（ureq），无 tokio/reqwest
+mdt-minecraft = { version = "0.6.10", default-features = false, features = ["tokio", "minimal"] }  # 极简：仅原版下载
+mdt-minecraft = { version = "0.6.10", default-features = false }              # 纯引擎：自行注入 Downloader
+mdt-minecraft = { version = "0.6.10", features = ["tui"] }                    # + TUI
+mdt-minecraft = { version = "0.6.10", features = ["cli"] }                    # + CLI 和 TUI
 ```
 
-`blocking` 特性会提供一个同名方法的同步 `BlockingClient`，其运行时依赖树不含 `tokio` 或 `reqwest`。
+`blocking` 特性会提供一个同名方法的同步 `BlockingClient`，其运行时依赖树不含 `tokio` 或 `reqwest`。`minimal` 特性只保留原版下载管线（`install_vanilla`、`versions`、`uninstall_modloader`）；未开启任何传输特性时，`build()` 会返回 `MdtError::MissingDownloader`，直到你注入自定义 `Downloader`。
+
+## 面向嵌入式受限环境的极简构建
+
+如果你想要在环境受限的嵌入式开发中使用 MDT，那么只使用最小子集会是你不错的绝佳选择。最小子集仅包含一套极度精简化的核心引擎体验：`asset`、`registry`、`virtual_dir` 与 `dual_loader` 模块被剥离，模组加载器安装（`install_modloader`、`full_install`、`setup_dual_loader`）被禁用，下载管线中的原生库解压被跳过。留下来的是一套必需的核心引擎——版本清单解析、SHA-1 校验、并发任务调度与卸载。
+
+配合 `default-features = false`，极简构建不携带 `tokio`、`reqwest` 或 `ureq`：文件 I/O 完全走 `std`，异步组合由 `futures` 完成，整个核心可以运行在你提供的执行器上。这正是它在嵌入式开发中的潜力所在：
+
+- **自带传输**——为你的平台网络栈（BLE、串口、私有总线、内存存储）实现一次 `Downloader`，MDT 的校验与调度核心就能跑在它之上。
+- **更小的代码面**——模组加载器、资源与双加载器机制完全不参与编译，固件只携带真正用到的代码。
+- **按需反馈与存储**——换成你自己的 `ProgressReporter`（LED、日志槽）与 `RegistryCache`（Flash、RAM），而不是默认的 stderr 输出与文件系统缓存。
+
+注意：`minimal` 仍然以 `std` 为目标（并非 `no_std`），并且它有意把环境特定的部分——传输、存储与上报——留给你自己实现。
 
 ## 文档
 

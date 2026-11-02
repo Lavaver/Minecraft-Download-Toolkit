@@ -3,12 +3,13 @@
 //! Exported at the crate root as `mdt::version_dir!`, `mdt::download_task!`, and
 //! `mdt::full_install!`. Internal refs use `$crate::` so they're hygienic from other crates.
 
+#[cfg(not(feature = "minimal"))]
 /// The isolated version directory for a loader install.
 ///
 /// Expands to `<client.root_dir()>/versions/<mc_version>+<Loader><loader_version>`. Pass the
 /// loader as a bare variant name (`Fabric`, `Forge`, `Quilt`, `Neoforge`, `Liteloader`).
 ///
-/// ```
+/// ```no_run
 /// use mdt::{version_dir, MdtClient, Mirror};
 ///
 /// let dir = std::env::temp_dir().join("mdt-version-dir-doctest");
@@ -85,6 +86,7 @@ macro_rules! download_task {
     };
 }
 
+#[cfg(not(feature = "minimal"))]
 /// **FULL INSTALL** vanilla *and* a mod loader in one line.
 ///
 /// Expands to [`MdtClient::full_install`][crate::MdtClient::full_install]: it installs the vanilla

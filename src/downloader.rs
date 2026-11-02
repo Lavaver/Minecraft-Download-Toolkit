@@ -18,7 +18,9 @@ use sha1::{Digest, Sha1};
 #[cfg(feature = "tokio")]
 use tokio::io::AsyncReadExt;
 
-use crate::error::{io_error, MdtError};
+use crate::error::MdtError;
+#[cfg(not(feature = "minimal"))]
+use crate::error::io_error;
 use crate::mirror::Mirror;
 use crate::urls::ManifestUrls;
 
@@ -493,6 +495,7 @@ async fn download_single_file(
     }
 
     // 3. Extract natives if requested.
+    #[cfg(not(feature = "minimal"))]
     if let Some(extract_dir) = task.extract_to {
         let dest_path = task.dest_path.clone();
         crate::io::spawn_blocking(move || -> Result<(), MdtError> {
