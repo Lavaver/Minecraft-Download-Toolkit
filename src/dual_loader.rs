@@ -124,7 +124,11 @@ pub fn detect_dual_loader_state(version_dir: &Path) -> DualLoaderState {
     let mut has_fabric = false;
     let mut has_quilt = false;
 
-    for entry in std::fs::read_dir(version_dir).into_iter().flatten().flatten() {
+    for entry in std::fs::read_dir(version_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -141,8 +145,12 @@ pub fn detect_dual_loader_state(version_dir: &Path) -> DualLoaderState {
 
     match (has_fabric, has_quilt) {
         (true, true) => DualLoaderState::Dual,
-        (true, false) => DualLoaderState::Single { present: ModLoader::Fabric },
-        (false, true) => DualLoaderState::Single { present: ModLoader::Quilt },
+        (true, false) => DualLoaderState::Single {
+            present: ModLoader::Fabric,
+        },
+        (false, true) => DualLoaderState::Single {
+            present: ModLoader::Quilt,
+        },
         (false, false) => DualLoaderState::Vanilla,
     }
 }
@@ -218,7 +226,7 @@ async fn copy_with_retry(src: &Path, dst: &Path) -> std::io::Result<u64> {
                 }
                 Err(e)
             }
-        }
+        };
     }
 }
 
@@ -246,24 +254,23 @@ pub async fn switch_loader_context(
             ))
         })?;
 
-    let target_json = find_loader_json(version_dir, mc_version, target_loader).ok_or_else(|| {
-        MdtError::InvalidManifest(format!(
-            "target loader {} is not installed in {}: cannot switch context. \
+    let target_json =
+        find_loader_json(version_dir, mc_version, target_loader).ok_or_else(|| {
+            MdtError::InvalidManifest(format!(
+                "target loader {} is not installed in {}: cannot switch context. \
              Call `setup_dual_loader()` first to install it",
-            target_loader.display_name(),
-            version_dir.display()
-        ))
-    })?;
-
-    let active = version_dir.join(format!("{mc_version}.json"));
-    copy_with_retry(&target_json, &active)
-        .await
-        .map_err(|e| {
-            MdtError::IoError(e).context(format!(
-                "switching loader context to {}",
-                target_loader.display_name()
+                target_loader.display_name(),
+                version_dir.display()
             ))
         })?;
+
+    let active = version_dir.join(format!("{mc_version}.json"));
+    copy_with_retry(&target_json, &active).await.map_err(|e| {
+        MdtError::IoError(e).context(format!(
+            "switching loader context to {}",
+            target_loader.display_name()
+        ))
+    })?;
 
     Ok(())
 }
@@ -308,7 +315,9 @@ mod tests {
 
         assert_eq!(
             detect_dual_loader_state(&dir),
-            DualLoaderState::Single { present: ModLoader::Fabric }
+            DualLoaderState::Single {
+                present: ModLoader::Fabric
+            }
         );
 
         std::fs::remove_dir_all(&dir).ok();
@@ -327,7 +336,9 @@ mod tests {
 
         assert_eq!(
             detect_dual_loader_state(&dir),
-            DualLoaderState::Single { present: ModLoader::Fabric }
+            DualLoaderState::Single {
+                present: ModLoader::Fabric
+            }
         );
 
         std::fs::remove_dir_all(&dir).ok();
@@ -372,7 +383,10 @@ mod tests {
             installed_loader_version(&dir, "1.16.5", ModLoader::Fabric),
             Some("0.20.0".to_string())
         );
-        assert_eq!(installed_loader_version(&dir, "1.16.5", ModLoader::Quilt), None);
+        assert_eq!(
+            installed_loader_version(&dir, "1.16.5", ModLoader::Quilt),
+            None
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -387,27 +401,27 @@ mod tests {
             r#"{"mainClass":"org.quiltmc.loader.impl.launch.knot.KnotClient"}"#,
         )
         .unwrap();
-        let vanilla: serde_json::Value = serde_json::from_str(
-            r#"{"mainClass":"net.minecraft.client.main.Main"}"#,
-        )
-        .unwrap();
+        let vanilla: serde_json::Value =
+            serde_json::from_str(r#"{"mainClass":"net.minecraft.client.main.Main"}"#).unwrap();
         // mainClass missing, but libraries reveal the loader.
-        let fabric_by_libs: serde_json::Value = serde_json::from_str(
-            r#"{"libraries":[{"name":"net.fabricmc:fabric-loader:0.20.0"}]}"#,
-        )
-        .unwrap();
+        let fabric_by_libs: serde_json::Value =
+            serde_json::from_str(r#"{"libraries":[{"name":"net.fabricmc:fabric-loader:0.20.0"}]}"#)
+                .unwrap();
 
         assert_eq!(loader_from_json_value(&fabric), Some(ModLoader::Fabric));
         assert_eq!(loader_from_json_value(&quilt), Some(ModLoader::Quilt));
         assert_eq!(loader_from_json_value(&vanilla), None);
-        assert_eq!(loader_from_json_value(&fabric_by_libs), Some(ModLoader::Fabric));
+        assert_eq!(
+            loader_from_json_value(&fabric_by_libs),
+            Some(ModLoader::Fabric)
+        );
 
         assert_eq!(opposite(ModLoader::Fabric), ModLoader::Quilt);
         assert_eq!(opposite(ModLoader::Quilt), ModLoader::Fabric);
     }
 
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
     async fn switch_loader_context_swaps_to_fabric() {
         let base = temp_dir();
         let dir = base.join("1.16.5");
@@ -429,10 +443,13 @@ mod tests {
         )
         .unwrap();
 
-        switch_loader_context(&dir, ModLoader::Fabric).await.unwrap();
+        switch_loader_context(&dir, ModLoader::Fabric)
+            .await
+            .unwrap();
 
         let active: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("1.16.5.json")).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(dir.join("1.16.5.json")).unwrap())
+                .unwrap();
         assert_eq!(
             active["mainClass"],
             "net.fabricmc.loader.impl.launch.knot.KnotClient"
@@ -450,7 +467,7 @@ mod tests {
     }
 
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
     async fn switch_loader_context_errors_when_target_missing() {
         let base = temp_dir();
         let dir = base.join("1.16.5");
@@ -467,10 +484,15 @@ mod tests {
         )
         .unwrap();
 
-        let err = switch_loader_context(&dir, ModLoader::Quilt).await.unwrap_err();
+        let err = switch_loader_context(&dir, ModLoader::Quilt)
+            .await
+            .unwrap_err();
         assert!(matches!(err, MdtError::InvalidManifest(_)), "got {err:?}");
         let msg = err.to_string();
-        assert!(msg.contains("Quilt") && msg.contains("setup_dual_loader"), "got {msg}");
+        assert!(
+            msg.contains("Quilt") && msg.contains("setup_dual_loader"),
+            "got {msg}"
+        );
 
         std::fs::remove_dir_all(&base).ok();
     }
@@ -486,7 +508,7 @@ mod tests {
 
     #[cfg(windows)]
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
     async fn switch_loader_context_retries_then_errors_on_locked_file() {
         use std::os::windows::fs::OpenOptionsExt;
 
@@ -518,7 +540,9 @@ mod tests {
             .unwrap();
 
         // The retry loop should exhaust its attempts and surface a context-wrapped I/O error.
-        let err = switch_loader_context(&dir, ModLoader::Fabric).await.unwrap_err();
+        let err = switch_loader_context(&dir, ModLoader::Fabric)
+            .await
+            .unwrap_err();
         match err {
             MdtError::Context { source, .. } => assert!(matches!(*source, MdtError::IoError(_))),
             other => panic!("expected a context-wrapped I/O error, got {other:?}"),

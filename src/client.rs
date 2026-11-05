@@ -6,11 +6,13 @@ use std::time::Duration;
 
 #[cfg(not(feature = "minimal"))]
 use crate::asset::AssetRegistry;
-use crate::customize::{Downloader, ProgressReporter, StderrReporter};
+#[cfg(not(feature = "minimal"))]
+use crate::customize::debug_line;
 #[cfg(feature = "tokio")]
 use crate::customize::HttpDownloader;
 #[cfg(all(feature = "blocking", not(feature = "tokio")))]
 use crate::customize::UreqDownloader;
+use crate::customize::{Downloader, ProgressReporter, StderrReporter};
 use crate::downloader::{self, VersionJson};
 #[cfg(not(feature = "minimal"))]
 use crate::dual_loader::{self, DualLoaderInfo, DualLoaderState};
@@ -20,9 +22,9 @@ use crate::http;
 use crate::installer;
 #[cfg(not(feature = "minimal"))]
 use crate::installer::{InstallRequest, InstalledVersion};
-use crate::manifest::{self, VersionEntry};
 #[cfg(not(feature = "minimal"))]
 use crate::manifest::latest_stable_loader_version;
+use crate::manifest::{self, VersionEntry};
 use crate::mirror::Mirror;
 use crate::modloader::ModLoader;
 use crate::urls::ManifestUrls;
@@ -126,8 +128,11 @@ impl MdtClient {
 
     /// Fetch the list of available Minecraft versions.
     pub async fn versions(&self) -> Result<Vec<VersionEntry>, MdtError> {
-        self.reporter.status(&format!("Updating {} index", self.mirror.label()));
-        let manifest = manifest::fetch_minecraft_version_manifest(self.downloader.as_ref(), &self.mirror).await?;
+        self.reporter
+            .status(&format!("Updating {} index", self.mirror.label()));
+        let manifest =
+            manifest::fetch_minecraft_version_manifest(self.downloader.as_ref(), &self.mirror)
+                .await?;
         Ok(manifest.versions)
     }
 
@@ -142,7 +147,8 @@ impl MdtClient {
     /// * [`MdtError::VersionNotFound`] if `version` isn't in the manifest.
     /// * [`MdtError::NetworkError`] / [`MdtError::ChecksumMismatch`] on download failures.
     pub async fn install_vanilla(&self, version: &str) -> Result<VersionJson, MdtError> {
-        self.reporter.status(&format!("Updating {} index", self.mirror.label()));
+        self.reporter
+            .status(&format!("Updating {} index", self.mirror.label()));
         let (text, version_json) =
             manifest::fetch_version_json(self.downloader.as_ref(), &self.mirror, version).await?;
         let urls = ManifestUrls::try_new(&self.mirror)?;
@@ -207,7 +213,10 @@ impl MdtClient {
         copy_vanilla: bool,
     ) -> Result<InstalledVersion, MdtError> {
         let mc_version = installer::read_vanilla_version_id(vanilla_dir).await?;
-        eprintln!("[mdt] install_modloader: resolved mc_version={mc_version}");
+        debug_line(
+            self.reporter.as_ref(),
+            &format!("install_modloader: resolved mc_version={mc_version}"),
+        );
 
         if !loader.compatible_with(&mc_version) {
             return Err(MdtError::LoaderInstallFailed(format!(
@@ -222,13 +231,24 @@ impl MdtClient {
         let target_dir = if copy_vanilla {
             let isolated_id = installer::installer_version_id(&mc_version, loader, loader_version);
             let isolated_dir = installer::version_dir(&self.root, &isolated_id);
-            eprintln!(
-                "[mdt] install_modloader: copy-on-write {} -> {}",
-                vanilla_dir.display(),
-                isolated_dir.display()
+            debug_line(
+                self.reporter.as_ref(),
+                &format!(
+                    "install_modloader: copy-on-write {} -> {}",
+                    vanilla_dir.display(),
+                    isolated_dir.display()
+                ),
             );
-            installer::copy_dir_recursive(vanilla_dir, &isolated_dir).await?;
-            eprintln!("[mdt] install_modloader: copy-on-write done");
+            installer::copy_dir_recursive_reported(
+                vanilla_dir,
+                &isolated_dir,
+                self.reporter.as_ref(),
+            )
+            .await?;
+            debug_line(
+                self.reporter.as_ref(),
+                "install_modloader: copy-on-write done",
+            );
             None
         } else {
             Some(vanilla_dir.to_path_buf())
@@ -262,27 +282,45 @@ impl MdtClient {
         loader_version: &str,
         copy_vanilla: bool,
     ) -> Result<InstalledVersion, MdtError> {
-        eprintln!("[mdt] full_install: ensuring vanilla {version}");
+        debug_line(
+            self.reporter.as_ref(),
+            &format!("full_install: ensuring vanilla {version}"),
+        );
         let vanilla_dir = self.root.join("versions").join(version);
         let vanilla_dir = if vanilla_dir.join(format!("{version}.json")).exists() {
-            eprintln!("[mdt] full_install: vanilla {version} already present, skipping");
+            debug_line(
+                self.reporter.as_ref(),
+                &format!("full_install: vanilla {version} already present, skipping"),
+            );
             vanilla_dir
         } else {
-            eprintln!("[mdt] full_install: installing vanilla {version}");
+            debug_line(
+                self.reporter.as_ref(),
+                &format!("full_install: installing vanilla {version}"),
+            );
             let installed = self.install_vanilla(version).await?;
-            eprintln!("[mdt] full_install: vanilla {version} installed");
+            debug_line(
+                self.reporter.as_ref(),
+                &format!("full_install: vanilla {version} installed"),
+            );
             // Point at the id the manifest actually reported (matches `version` in the common case).
             self.root.join("versions").join(&installed.id)
         };
-        eprintln!(
-            "[mdt] full_install: installing loader {} {} (copy_vanilla={copy_vanilla})",
-            loader.display_name(),
-            loader_version
+        debug_line(
+            self.reporter.as_ref(),
+            &format!(
+                "full_install: installing loader {} {} (copy_vanilla={copy_vanilla})",
+                loader.display_name(),
+                loader_version
+            ),
         );
         let result = self
             .install_modloader(&vanilla_dir, loader, loader_version, copy_vanilla)
             .await;
-        eprintln!("[mdt] full_install: loader install finished");
+        debug_line(
+            self.reporter.as_ref(),
+            "full_install: loader install finished",
+        );
         result
     }
 
@@ -363,22 +401,26 @@ impl MdtClient {
                 let quilt = self
                     .resolve_loader_version(ModLoader::Quilt, quilt_version)
                     .await?;
-                self.install_dual_loader(version_dir, ModLoader::Fabric, &fabric).await?;
-                self.install_dual_loader(version_dir, ModLoader::Quilt, &quilt).await?;
+                self.install_dual_loader(version_dir, ModLoader::Fabric, &fabric)
+                    .await?;
+                self.install_dual_loader(version_dir, ModLoader::Quilt, &quilt)
+                    .await?;
                 ModLoader::Quilt
             }
             DualLoaderState::Single { present } => {
                 let other = dual_loader::opposite(present);
                 // Preserve the present loader's canonical JSON if a legacy in-place install
                 // hasn't produced one yet.
-                self.ensure_canonical_json(version_dir, &mc_version, present).await?;
+                self.ensure_canonical_json(version_dir, &mc_version, present)
+                    .await?;
                 let other_provided = match other {
                     ModLoader::Fabric => fabric_version,
                     ModLoader::Quilt => quilt_version,
                     _ => None,
                 };
                 let other_version = self.resolve_loader_version(other, other_provided).await?;
-                self.install_dual_loader(version_dir, other, &other_version).await?;
+                self.install_dual_loader(version_dir, other, &other_version)
+                    .await?;
                 other
             }
             DualLoaderState::Dual => {
@@ -391,8 +433,10 @@ impl MdtClient {
             }
         };
 
-        let fabric_version = dual_loader::installed_loader_version(version_dir, &mc_version, ModLoader::Fabric);
-        let quilt_version = dual_loader::installed_loader_version(version_dir, &mc_version, ModLoader::Quilt);
+        let fabric_version =
+            dual_loader::installed_loader_version(version_dir, &mc_version, ModLoader::Fabric);
+        let quilt_version =
+            dual_loader::installed_loader_version(version_dir, &mc_version, ModLoader::Quilt);
 
         Ok(DualLoaderInfo {
             mc_version,
@@ -414,10 +458,14 @@ impl MdtClient {
         }
         let entries = match loader {
             ModLoader::Fabric => {
-                manifest::fetch_fabric_manifest(self.downloader.as_ref(), &self.mirror).await?.loader
+                manifest::fetch_fabric_manifest(self.downloader.as_ref(), &self.mirror)
+                    .await?
+                    .loader
             }
             ModLoader::Quilt => {
-                manifest::fetch_quilt_manifest(self.downloader.as_ref(), &self.mirror).await?.loader
+                manifest::fetch_quilt_manifest(self.downloader.as_ref(), &self.mirror)
+                    .await?
+                    .loader
             }
             other => {
                 return Err(MdtError::LoaderInstallFailed(format!(
@@ -427,7 +475,10 @@ impl MdtClient {
             }
         };
         latest_stable_loader_version(&entries).ok_or_else(|| {
-            MdtError::LoaderInstallFailed(format!("no stable {} version found", loader.display_name()))
+            MdtError::LoaderInstallFailed(format!(
+                "no stable {} version found",
+                loader.display_name()
+            ))
         })
     }
 
@@ -440,7 +491,9 @@ impl MdtClient {
         loader: ModLoader,
         version: &str,
     ) -> Result<(), MdtError> {
-        let installed = self.install_modloader(version_dir, loader, version, false).await?;
+        let installed = self
+            .install_modloader(version_dir, loader, version, false)
+            .await?;
         let canonical = version_dir.join(format!("{}.json", installed.id));
         crate::io::copy(&installed.version_json, &canonical).await?;
         Ok(())
@@ -607,7 +660,11 @@ impl MdtClientBuilder {
         std::fs::create_dir_all(&self.root)?;
 
         #[cfg(feature = "tokio")]
-        let http = http::build_client(self.proxy.as_deref(), self.connect_timeout, self.read_timeout)?;
+        let http = http::build_client(
+            self.proxy.as_deref(),
+            self.connect_timeout,
+            self.read_timeout,
+        )?;
 
         let downloader: Arc<dyn Downloader> = self.downloader.map_or_else(
             || -> Result<Arc<dyn Downloader>, MdtError> {
@@ -630,7 +687,9 @@ impl MdtClientBuilder {
             mirror: self.mirror,
             root: self.root,
             concurrency: self.concurrency,
-            reporter: self.reporter.unwrap_or_else(|| Arc::new(StderrReporter::new())),
+            reporter: self
+                .reporter
+                .unwrap_or_else(|| Arc::new(StderrReporter::new())),
             proxy: self.proxy,
             connect_timeout: self.connect_timeout,
             read_timeout: self.read_timeout,

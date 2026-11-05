@@ -5,6 +5,52 @@
 
 use thiserror::Error;
 
+use crate::security::redact_credentials;
+
+/// One file that failed after every retry was exhausted.
+///
+/// Carries the *reason* as well as the URL, so an upper layer can tell "the mirror answered 404"
+/// from "the disk is full" instead of guessing.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FailedDownload {
+    /// The URL that failed. Kept verbatim: it is what a caller retries.
+    pub url: String,
+    /// The last error for this file, e.g. `network error: HTTP status 404 Not Found`.
+    pub reason: String,
+}
+
+impl FailedDownload {
+    /// Build a failure record from a URL and the reason it failed.
+    #[must_use]
+    pub fn new(url: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            reason: reason.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for FailedDownload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Redacted at render time, so the raw URL stays usable for a retry.
+        write!(
+            f,
+            "{} ({})",
+            redact_credentials(&self.url),
+            redact_credentials(&self.reason)
+        )
+    }
+}
+
+impl std::fmt::Debug for FailedDownload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Deliberately the same as `Display`: `MdtError::PartialDownloadFailed` renders its list
+        // with `{0:?}`, and launchers log `{:?}` straight into a file, so Debug must be as careful
+        // with credentials as Display is.
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
 /// The error every MDT call can return.
 ///
 /// Two kinds of variants:
@@ -101,7 +147,29 @@ pub enum MdtError {
 
     /// Some downloads failed after exhausting retries; the remaining queue still completed.
     #[error("partial download failure: {0:?}")]
-    PartialDownloadFailed(Vec<String>),
+    PartialDownloadFailed(Vec<FailedDownload>),
+
+    /// A `providers.runtime.toml` file could not be read or parsed.
+    #[error("invalid runtime provider config at {path}: {reason}")]
+    InvalidProviderConfig {
+        /// The file that failed.
+        path: String,
+        /// Why it failed (already credential-redacted).
+        reason: String,
+    },
+
+    /// An archive entry tried to escape its extraction root, or the destination already exists as
+    /// a symbolic link (Zip Slip / symlink-escape defence).
+    ///
+    /// The entry name is printed with `{:?}`, which escapes control characters: a hostile archive
+    /// cannot inject ANSI sequences or line breaks into a launcher's log through this message.
+    #[error("unsafe archive entry: {entry:?} ({reason})")]
+    UnsafeArchivePath {
+        /// The offending entry name (or destination path), exactly as encountered.
+        entry: String,
+        /// Why it was rejected.
+        reason: &'static str,
+    },
 
     /// A virtual mount (hardlink / symlink / copy) failed to materialize a file.
     #[error("virtual mount failed: {0}")]
@@ -191,11 +259,49 @@ mod tests {
     }
 
     #[test]
-    fn partial_download_failed_lists_urls() {
-        let err = MdtError::PartialDownloadFailed(vec!["https://a".to_string(), "https://b".to_string()]);
+    fn partial_download_failed_lists_urls_and_reasons() {
+        let err = MdtError::PartialDownloadFailed(vec![
+            FailedDownload::new(
+                "https://a/x.jar",
+                "network error: HTTP status 404 Not Found",
+            ),
+            FailedDownload::new("https://b/y.jar", "disk space exhausted during download"),
+        ]);
         let s = err.to_string();
         assert!(s.contains("partial download failure"), "{s}");
-        assert!(s.contains("https://a") && s.contains("https://b"), "{s}");
+        assert!(
+            s.contains("https://a/x.jar") && s.contains("https://b/y.jar"),
+            "{s}"
+        );
+        assert!(
+            s.contains("404") && s.contains("disk space exhausted"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn partial_download_failed_never_leaks_credentials() {
+        // Negative test: neither Display nor Debug may expose the userinfo of a failed URL.
+        let url = "https://alice:hunter2@mirror.example/a.jar";
+        let err = MdtError::PartialDownloadFailed(vec![FailedDownload::new(
+            url,
+            format!("network error while fetching {url}"),
+        )]);
+
+        for rendered in [err.to_string(), format!("{err:?}")] {
+            assert!(!rendered.contains("hunter2"), "leaked password: {rendered}");
+            assert!(!rendered.contains("alice"), "leaked user: {rendered}");
+            assert!(rendered.contains("mirror.example/a.jar"), "{rendered}");
+        }
+
+        // The raw URL is still reachable for a retry.
+        match &err {
+            MdtError::PartialDownloadFailed(failures) => {
+                assert_eq!(failures[0].url, url);
+                assert!(failures[0].reason.contains("fetching"));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
     }
 
     #[cfg(any(feature = "tokio", feature = "blocking", not(feature = "minimal")))]

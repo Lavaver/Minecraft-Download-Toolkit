@@ -62,9 +62,8 @@ async fn install_modern(
         "{}/net/minecraftforge/forge/{}/forge-{}-installer.jar",
         urls.forge_maven, maven_version, maven_version
     );
-    let rel_path = format!(
-        "net/minecraftforge/forge/{maven_version}/forge-{maven_version}-installer.jar"
-    );
+    let rel_path =
+        format!("net/minecraftforge/forge/{maven_version}/forge-{maven_version}-installer.jar");
     let reg_dir = registry::modloader_dir(req.loader.display_name(), &forge_version);
 
     install_via_official_installer(
@@ -75,6 +74,7 @@ async fn install_modern(
         urls,
         Some(&reg_dir),
         &rel_path,
+        req.reporter.as_ref(),
     )
     .await?;
 
@@ -131,6 +131,7 @@ async fn install_legacy(
         &req.mc_version,
         &forge_version,
         req.target_dir.as_deref(),
+        req.reporter.as_ref(),
     )
     .await
 }

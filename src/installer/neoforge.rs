@@ -25,7 +25,8 @@ pub async fn install(
         "{}/net/neoforged/neoforge/{}/neoforge-{}-installer.jar",
         urls.neoforge_maven, maven_version, maven_version
     );
-    let rel_path = format!("net/neoforged/neoforge/{maven_version}/neoforge-{maven_version}-installer.jar");
+    let rel_path =
+        format!("net/neoforged/neoforge/{maven_version}/neoforge-{maven_version}-installer.jar");
     let reg_dir = registry::modloader_dir(req.loader.display_name(), &req.loader_version);
 
     install_via_official_installer(
@@ -36,6 +37,7 @@ pub async fn install(
         &urls,
         Some(&reg_dir),
         &rel_path,
+        req.reporter.as_ref(),
     )
     .await?;
 

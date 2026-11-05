@@ -9,13 +9,62 @@ use mdt::downloader::{
 };
 
 #[test]
+fn test_build_tasks_drops_untrusted_entries() {
+    // Negative test: a manifest entry with a bogus SHA-1, a non-http URL, or a traversing path must
+    // never become a download task.
+    let json_str = r#"
+    {
+        "id": "1.20.1",
+        "downloads": {
+            "client": {
+                "sha1": "not-a-real-sha1",
+                "size": 1,
+                "url": "https://example.com/client.jar"
+            }
+        },
+        "libraries": [
+            {
+                "name": "evil:file-scheme:1",
+                "downloads": {
+                    "artifact": {
+                        "path": "evil/evil.jar",
+                        "sha1": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "size": 1,
+                        "url": "file:///etc/passwd"
+                    }
+                }
+            },
+            {
+                "name": "evil:traversal:1",
+                "downloads": {
+                    "artifact": {
+                        "path": "../../../../etc/shadow",
+                        "sha1": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        "size": 1,
+                        "url": "https://example.com/shadow"
+                    }
+                }
+            }
+        ]
+    }
+    "#;
+
+    let version_json: VersionJson = serde_json::from_str(json_str).unwrap();
+    let tasks = build_tasks_from_version_json(&version_json, &PathBuf::from(".minecraft"));
+    assert!(
+        tasks.is_empty(),
+        "untrusted entries became tasks: {tasks:?}"
+    );
+}
+
+#[test]
 fn test_build_tasks_from_version_json() {
     let json_str = r#"
     {
         "id": "1.20.1",
         "downloads": {
             "client": {
-                "sha1": "client_sha1_mock",
+                "sha1": "1111111111111111111111111111111111111111",
                 "size": 1000,
                 "url": "https://piston-data.mojang.com/v1/objects/client.jar"
             }
@@ -26,7 +75,7 @@ fn test_build_tasks_from_version_json() {
                 "downloads": {
                     "artifact": {
                         "path": "net/java/jinput/jinput/2.0.5/jinput-2.0.5.jar",
-                        "sha1": "lib_sha1_mock",
+                        "sha1": "2222222222222222222222222222222222222222",
                         "size": 500,
                         "url": "https://libraries.minecraft.net/net/java/jinput/jinput/2.0.5/jinput-2.0.5.jar"
                     }
@@ -38,13 +87,13 @@ fn test_build_tasks_from_version_json() {
                     "classifiers": {
                         "natives-linux": {
                             "path": "org/lwjgl/lwjgl/3.3.1/lwjgl-3.3.1-natives-linux.jar",
-                            "sha1": "native_linux_mock",
+                            "sha1": "3333333333333333333333333333333333333333",
                             "size": 200,
                             "url": "https://libraries.minecraft.net/natives-linux.jar"
                         },
                         "natives-windows": {
                             "path": "org/lwjgl/lwjgl/3.3.1/lwjgl-3.3.1-natives-windows.jar",
-                            "sha1": "native_win_mock",
+                            "sha1": "4444444444444444444444444444444444444444",
                             "size": 300,
                             "url": "https://libraries.minecraft.net/natives-windows.jar"
                         }
@@ -69,21 +118,40 @@ fn test_build_tasks_from_version_json() {
     let current_os = std::env::consts::OS;
     // client.jar + the jinput library + (natives for the current OS). The asset index is no longer
     // part of this list — it is fetched separately via the global index cache.
-    let expected_count = 2 + if current_os == "windows" || current_os == "linux" || current_os == "macos" { 1 } else { 0 };
+    let expected_count =
+        2 + if current_os == "windows" || current_os == "linux" || current_os == "macos" {
+            1
+        } else {
+            0
+        };
 
     assert_eq!(tasks.len(), expected_count, "任务数量不对");
 
-    assert!(tasks.iter().any(|t| t.dest_path.ends_with("versions/1.20.1/1.20.1.jar")));
+    assert!(tasks
+        .iter()
+        .any(|t| t.dest_path.ends_with("versions/1.20.1/1.20.1.jar")));
 
-    assert!(tasks.iter().any(|t| t.dest_path.ends_with("libraries/net/java/jinput/jinput/2.0.5/jinput-2.0.5.jar")));
+    assert!(tasks.iter().any(|t| t
+        .dest_path
+        .ends_with("libraries/net/java/jinput/jinput/2.0.5/jinput-2.0.5.jar")));
 
     let native_task = tasks.iter().find(|t| t.extract_to.is_some());
     if current_os == "windows" {
         assert!(native_task.is_some(), "Windows 下应该找到 Natives 任务");
-        assert!(native_task.unwrap().dest_path.to_str().unwrap().contains("natives-windows"));
+        assert!(native_task
+            .unwrap()
+            .dest_path
+            .to_str()
+            .unwrap()
+            .contains("natives-windows"));
     } else if current_os == "linux" {
         assert!(native_task.is_some(), "Linux 下应该找到 Natives 任务");
-        assert!(native_task.unwrap().dest_path.to_str().unwrap().contains("natives-linux"));
+        assert!(native_task
+            .unwrap()
+            .dest_path
+            .to_str()
+            .unwrap()
+            .contains("natives-linux"));
     }
 }
 
@@ -107,5 +175,7 @@ fn test_build_tasks_from_asset_index() {
         tasks[0].url,
         "https://resources.download.minecraft.net/bd/bdf48ef6b5d0d23bbb02e17d04865216179f510a"
     );
-    assert!(tasks[0].dest_path.ends_with("assets/objects/bd/bdf48ef6b5d0d23bbb02e17d04865216179f510a"));
+    assert!(tasks[0]
+        .dest_path
+        .ends_with("assets/objects/bd/bdf48ef6b5d0d23bbb02e17d04865216179f510a"));
 }

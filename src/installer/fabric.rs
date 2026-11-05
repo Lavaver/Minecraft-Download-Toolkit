@@ -18,8 +18,8 @@ pub async fn install(
     let urls = ManifestUrls::try_new(&req.mirror)?;
     let mirrored = urls.fabric_profile(&req.loader_version, &req.mc_version);
     // Mirror first, official as fallback.
-    let official =
-        ManifestUrls::try_new(&Mirror::Mojang)?.fabric_profile(&req.loader_version, &req.mc_version);
+    let official = ManifestUrls::try_new(&Mirror::Mojang)?
+        .fabric_profile(&req.loader_version, &req.mc_version);
     let candidates = dedup_urls(&[mirrored, official]);
     install_from_profile(downloader, &candidates, &req, &urls).await
 }

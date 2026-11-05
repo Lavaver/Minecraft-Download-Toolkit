@@ -58,13 +58,28 @@ mod tests {
 
     #[test]
     fn layout_follows_standard_structure() {
-        let src = PathBuf::from("src").join("mojang").join("1.16.5").join("main");
-        assert!(vanilla_asset_dir("1.16.5").ends_with(src), "{:?}", vanilla_asset_dir("1.16.5"));
+        let src = PathBuf::from("src")
+            .join("mojang")
+            .join("1.16.5")
+            .join("main");
+        assert!(
+            vanilla_asset_dir("1.16.5").ends_with(src),
+            "{:?}",
+            vanilla_asset_dir("1.16.5")
+        );
 
         let idx = PathBuf::from("index").join("mojang").join(".cache");
-        assert!(index_cache_dir("mojang").ends_with(idx), "{:?}", index_cache_dir("mojang"));
+        assert!(
+            index_cache_dir("mojang").ends_with(idx),
+            "{:?}",
+            index_cache_dir("mojang")
+        );
 
         let ml = PathBuf::from("Fabric").join("0.15.11");
-        assert!(modloader_dir("Fabric", "0.15.11").ends_with(ml), "{:?}", modloader_dir("Fabric", "0.15.11"));
+        assert!(
+            modloader_dir("Fabric", "0.15.11").ends_with(ml),
+            "{:?}",
+            modloader_dir("Fabric", "0.15.11")
+        );
     }
 }

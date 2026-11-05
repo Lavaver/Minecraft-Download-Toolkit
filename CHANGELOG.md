@@ -1,5 +1,87 @@
 # Changelog
 
+## [0.7.0] | Security hardening & observability
+
+> [!IMPORTANT]
+> One breaking change: `MdtError::PartialDownloadFailed` now carries `Vec<FailedDownload>` instead of
+> `Vec<String>` (first bullet below). Everything else in this release is additive.
+
+- **Breaking — `PartialDownloadFailed` carries reasons** — the variant is now
+  `PartialDownloadFailed(Vec<FailedDownload>)`, where `FailedDownload { url, reason }` records the
+  last error for each file. An upper layer can finally tell "the mirror answered 404" from "the disk
+  is full" instead of seeing a bare URL. The raw URL stays available for a retry; both `Display` and
+  `Debug` redact its userinfo.
+
+- **Zip Slip defence** — every archive entry now passes `safe_path::validate_extract_path` before
+  anything touches the filesystem, in both `unzip_jar` and native extraction. Absolute paths, `..`
+  components (either separator), Windows drive prefixes and NTFS alternate data streams
+  (`file.txt:hidden`), NUL bytes, and — on Windows — device names such as `CON` or `COM1` are
+  rejected, and the first offending entry aborts the whole extraction with the new
+  `MdtError::UnsafeArchivePath { entry, reason }` instead of being skipped. A destination that
+  already exists as a symbolic link is refused rather than written through.
+
+- **No symlink escape on the copy fallback** — when a virtual mount falls back from hardlink/symlink
+  to a physical copy, the target is inspected with `symlink_metadata` (never `metadata`), a planted
+  link is refused with `Security: Symlink escape blocked`, and the file is created with
+  `create_new` (new `io::copy_create_new`), which fails atomically when anything — including a
+  link — already exists at that path. `fs::copy` / `File::create` are no longer used there.
+
+- **Credential redaction** — new `redact_credentials` (own `security` module, re-exported from
+  `customize` so existing import paths keep working) turns `scheme://user:pass@host` into
+  `scheme://***:***@host`. It is idempotent, UTF-8 safe, linear in the input, and leaves the path and
+  query alone (a `?token=` value is part of the resource and cannot be told apart from a legitimate
+  parameter). It is applied at one chokepoint, `customize::debug_line`, and by `FailedDownload`'s
+  `Display`/`Debug`, so a mirror URL with an embedded password cannot reach a launcher's log.
+
+- **`ProgressReporter::debug`** — new method with an empty default, so existing reporters compile
+  unchanged. `StderrReporter` renders it as `[mdt] …` above the pinned progress line, and every
+  `eprintln!` in the library now goes through it: a launcher can intercept or silence MDT's internal
+  trace instead of having it written straight to stderr. Public free functions keep their signatures
+  (they delegate to the new `*_reported` internals with `NoopReporter`);
+  `mount_all_with_reporter` and `VirtualDir::mount_with_reporter` are the additive entry points that
+  accept your reporter.
+
+- **Runtime mirror overrides can be reloaded** — `RUNTIME_PROVIDERS` is now
+  `RwLock<Option<…>>` rather than a `OnceLock`, so a failed load is no longer cached forever. New
+  `reload_runtime_providers()` (typed `MdtError::InvalidProviderConfig` on failure) and
+  `runtime_providers_error()` let a long-lived launcher pick up an edited `providers.runtime.toml`
+  without restarting.
+
+- **Fixed — `providers.runtime.toml` was never actually read** — the file used to be parsed with
+  `str::parse::<toml::Value>()`, which parses a single TOML *value* rather than a document, so every
+  real `[section]` file failed with "unexpected content, expected nothing" and the override table
+  stayed silently empty. It is now parsed with `toml::from_str::<toml::Table>`.
+
+- **Prefix-based mirror rewriting** — `apply_mirror` / `apply_maven_mirror` no longer use
+  `String::replace`. A rule fires only when the URL starts with its `from` prefix *on a URL
+  boundary*, so `https://piston-meta.mojang.com` no longer rewrites
+  `https://piston-meta.mojang.com.evil/…` or a Mojang URL embedded in another site's query string.
+  The join keeps exactly one separator (no `//`, no `mavencom/x.jar` glue), and `maven_exclude` is
+  matched against the URL's host — exact or subdomain — instead of arbitrary text in the URL.
+
+- **Manifest trust boundary** — download tasks are built only from entries whose SHA-1 is a real
+  40-char digest, whose URL is `http(s)` and whose Maven-relative path stays inside `libraries/`
+  (`is_sha1_hex`, `is_safe_http_url`, `validate_extract_path`); anything else is dropped instead of
+  being fetched unverified. The asset-index descriptor (`id`, `sha1`, `url`) is validated before it
+  becomes a filename or a cache key, `AssetRegistry::load` rejects an `index_id` that names a path,
+  and a loader profile whose library `url` is not `http(s)` is rejected outright (SSRF).
+
+- **A cache hit is no longer "the file exists"** — the LiteLoader JAR, `libraries/` copies and
+  `download_artifact_verified`'s fast path all require a matching persisted SHA-1 sidecar; an
+  unverifiable file is re-downloaded and re-hashed instead of being mounted. The fast path also
+  returns early when the destination already matches, skipping the cache lookup and the copy.
+
+- **No symlink following outside extraction** — `copy_dir_sync` refuses a symlink in the source or
+  at the destination and writes copies with `create_new` (never `fs::copy`);
+  `swap_loader_json_in_place` and `read_vanilla_launch_args` refuse to touch a version JSON that is
+  a symlink; `object_path` quarantines a short/non-hex hash under `invalid/` instead of panicking on
+  `&hash[..2]`; and `sync` relies on the downloader's single size+SHA-1 pre-check rather than
+  hashing the registry copy a second time.
+
+- **Internal** — `tempfile` joins the dev-dependencies. New negative tests cover zip-slip entries,
+  planted and dangling symlinks, `create_new` overwrite attempts, `..`/ADS/device-name paths, the
+  credential-leak shapes and reload-after-fix. MSRV is unchanged at 1.85.
+
 ## [0.6.10] | Minimal builds & graceful bare-engine errors
 
 - **`minimal` feature** — if you want to use MDT in a resource-constrained embedded environment,

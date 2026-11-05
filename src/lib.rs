@@ -89,7 +89,7 @@
 //!   `Downloader` (e.g. `reqwest::blocking`) and call `BlockingClient` from a `std::thread`:
 //!
 //! ```toml
-//! mdt-minecraft = { version = "0.6", features = ["blocking"] }
+//! mdt-minecraft = { version = "0.7", features = ["blocking"] }
 //! ```
 
 #[cfg(all(feature = "blocking", feature = "minimal"))]
@@ -102,6 +102,8 @@ mod error;
 mod http;
 mod io;
 mod macros;
+mod safe_path;
+mod security;
 
 #[cfg(not(feature = "minimal"))]
 pub mod asset;
@@ -132,29 +134,57 @@ pub use asset::AssetRegistry;
 #[cfg(all(feature = "blocking", not(feature = "minimal")))]
 pub use blocking::{BlockingClient, BlockingClientBuilder};
 pub use client::{MdtClient, MdtClientBuilder};
-pub use customize::{
-    format_bytes, format_duration, Downloader, FsRegistryCache, ProgressReporter, RegistryCache,
-    StderrReporter,
-};
 #[cfg(feature = "tokio")]
 pub use customize::HttpDownloader;
 #[cfg(feature = "blocking")]
 pub use customize::UreqDownloader;
+pub use customize::{
+    format_bytes, format_duration, redact_credentials, Downloader, FsRegistryCache, NoopReporter,
+    ProgressReporter, RegistryCache, StderrReporter,
+};
 pub use downloader::{AssetIndex, AssetObject, DownloadTask, VersionJson};
 #[cfg(not(feature = "minimal"))]
 pub use dual_loader::{DualLoaderInfo, DualLoaderState};
-pub use error::MdtError;
+pub use error::{FailedDownload, MdtError};
 #[cfg(not(feature = "minimal"))]
 pub use installer::{InstallMethod, InstallRequest, InstalledVersion};
 pub use manifest::{
-    FabricVersionsList, ForgeVersionsList, LatestMinecraftVersion, LiteLoaderVersionEntry,
-    LoaderVersionEntry, ManifestData, MavenMetadata, MinecraftVersionsList, QuiltVersionsList,
-    VersionEntry, VersionType, fetch_all_manifests, latest_stable_loader_version,
-    loader_versions_from_data, neoforge_mc_prefix,
+    fetch_all_manifests, latest_stable_loader_version, loader_versions_from_data,
+    neoforge_mc_prefix, FabricVersionsList, ForgeVersionsList, LatestMinecraftVersion,
+    LiteLoaderVersionEntry, LoaderVersionEntry, ManifestData, MavenMetadata, MinecraftVersionsList,
+    QuiltVersionsList, VersionEntry, VersionType,
 };
 pub use mc_version::McVersion;
 pub use mirror::Mirror;
 pub use modloader::ModLoader;
-pub use urls::ManifestUrls;
+pub use urls::{reload_runtime_providers, runtime_providers_error, ManifestUrls};
 #[cfg(not(feature = "minimal"))]
-pub use virtual_dir::{mount_all, VirtualDir};
+pub use virtual_dir::{mount_all, mount_all_with_reporter, VirtualDir};
+
+/// Helpers shared by unit tests. Test-only, so they never reach a user's build.
+///
+/// Gated on `not(minimal)` because every test that needs a symlink lives in a module the `minimal`
+/// build does not compile.
+#[cfg(all(test, not(feature = "minimal")))]
+pub(crate) mod test_support {
+    use std::path::Path;
+
+    /// Create a file symlink, returning `false` when the OS refuses.
+    ///
+    /// Windows only grants `CreateSymbolicLink` to elevated processes or when Developer Mode is
+    /// on, so tests that need a link must skip themselves instead of failing on an unelevated CI
+    /// runner.
+    pub(crate) fn try_symlink_file(original: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        let result = std::os::unix::fs::symlink(original, link);
+        #[cfg(windows)]
+        let result = std::os::windows::fs::symlink_file(original, link);
+        #[cfg(not(any(unix, windows)))]
+        let result: std::io::Result<()> = Err(std::io::Error::other("symlinks unsupported"));
+
+        if let Err(e) = &result {
+            eprintln!("[test] cannot create a symlink ({e}); the symlink test is skipped");
+        }
+        result.is_ok()
+    }
+}

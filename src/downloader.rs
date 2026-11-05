@@ -12,15 +12,16 @@ use std::time::{Duration, Instant};
 use futures::stream::{self, StreamExt};
 use futures::FutureExt;
 
-use crate::customize::{Downloader, ProgressReporter};
+use crate::customize::{debug_line, redact_credentials, Downloader, ProgressReporter};
+use crate::security::{is_safe_http_url, is_sha1_hex};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 #[cfg(feature = "tokio")]
 use tokio::io::AsyncReadExt;
 
-use crate::error::MdtError;
 #[cfg(not(feature = "minimal"))]
 use crate::error::io_error;
+use crate::error::{FailedDownload, MdtError};
 use crate::mirror::Mirror;
 use crate::urls::ManifestUrls;
 
@@ -116,7 +117,9 @@ pub struct DownloadTask {
 /// Evaluate whether the current platform should download this library.
 fn evaluate_rules(rules: &Option<Vec<Rule>>) -> bool {
     // Mojang 你不干人事.png
-    let Some(rules) = rules else { return true; };
+    let Some(rules) = rules else {
+        return true;
+    };
     let os_name = std::env::consts::OS;
     let os_arch = std::env::consts::ARCH;
 
@@ -182,7 +185,7 @@ pub async fn execute_downloads(
         done: 0,
         next_report: report_every,
     }));
-    let failed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let failed: Arc<Mutex<Vec<FailedDownload>>> = Arc::new(Mutex::new(Vec::new()));
 
     reporter.progress_bytes(0, total, total_bytes);
 
@@ -200,7 +203,7 @@ pub async fn execute_downloads(
             .file_name()
             .and_then(|n| n.to_str())
             .map(str::to_string);
-        download_single_file(task, mirror, urls, downloader, failed).map(move |res| {
+        download_single_file(task, mirror, urls, downloader, failed, reporter).map(move |res| {
             let downloaded = matches!(&res, Ok(true));
             if downloaded {
                 downloaded_count.fetch_add(1, Ordering::Relaxed);
@@ -416,6 +419,7 @@ const MAX_DOWNLOAD_RETRIES: u32 = 3;
 
 /// A small (0..250ms) jitter derived from the clock, used to spread out retry storms without a
 /// `rand` dependency.
+#[cfg(not(test))]
 fn jitter_millis() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now()
@@ -423,6 +427,22 @@ fn jitter_millis() -> u64 {
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
     u64::from(nanos % 250)
+}
+
+/// How long to wait before retry number `attempt` (1-based): 1s, 2s, 4s plus jitter.
+///
+/// Returns zero under `cfg(test)`: a soft-failure test must not spend seven seconds asleep to
+/// observe a code path whose timing is irrelevant to it.
+fn retry_backoff(attempt: u32) -> Duration {
+    #[cfg(test)]
+    {
+        let _ = attempt;
+        Duration::ZERO
+    }
+    #[cfg(not(test))]
+    {
+        Duration::from_secs(1u64 << (attempt - 1)) + Duration::from_millis(jitter_millis())
+    }
 }
 
 /// Download a file with exponential backoff, deleting any partial file between attempts.
@@ -435,9 +455,7 @@ async fn download_with_retries(
     let mut last_err = None;
     for attempt in 0..=MAX_DOWNLOAD_RETRIES {
         if attempt > 0 {
-            let base = Duration::from_secs(1u64 << (attempt - 1)); // 1s, 2s, 4s
-            let jitter = Duration::from_millis(jitter_millis());
-            crate::io::sleep(base + jitter).await;
+            crate::io::sleep(retry_backoff(attempt)).await;
         }
         match download_file_stream(task, mirror, urls, downloader).await {
             Ok(()) => return Ok(()),
@@ -455,14 +473,16 @@ async fn download_with_retries(
 /// Download a single file, skipping if it already exists with a matching SHA-1, then extract
 /// natives when requested. Returns `true` when a fresh copy was actually downloaded.
 ///
-/// File-level network failures are retried with backoff and then *soft-failed* (the URL is pushed
-/// onto `failed` and `Ok(false)` is returned) so one bad asset never kills the whole batch.
+/// File-level network failures are retried with backoff and then *soft-failed* (a
+/// [`FailedDownload`] carrying the underlying reason is pushed onto `failed` and `Ok(false)` is
+/// returned) so one bad asset never kills the whole batch.
 async fn download_single_file(
     task: DownloadTask,
     mirror: &Mirror,
     urls: &ManifestUrls,
     downloader: &dyn Downloader,
-    failed: Arc<Mutex<Vec<String>>>,
+    failed: Arc<Mutex<Vec<FailedDownload>>>,
+    reporter: &dyn ProgressReporter,
 ) -> Result<bool, MdtError> {
     // 1. Pre-check: skip if the file already exists and its SHA-1 matches.
     let mut need_download = true;
@@ -485,11 +505,19 @@ async fn download_single_file(
             crate::io::create_dir_all(parent).await?;
         }
         if let Err(e) = download_with_retries(&task, mirror, urls, downloader).await {
-            eprintln!(
-                "[mdt] WARN: Failed to download {} after {MAX_DOWNLOAD_RETRIES} retries ({e}). Skipping...",
-                task.url
+            // Keep the reason: an upper layer must be able to tell a 404 from a full disk.
+            let reason = redact_credentials(&e.to_string());
+            debug_line(
+                reporter,
+                &format!(
+                    "WARN: Failed to download {} after {MAX_DOWNLOAD_RETRIES} retries ({reason}). Skipping...",
+                    task.url
+                ),
             );
-            failed.lock().unwrap().push(task.url.clone());
+            failed
+                .lock()
+                .unwrap()
+                .push(FailedDownload::new(task.url.clone(), reason));
             return Ok(false);
         }
     }
@@ -499,8 +527,9 @@ async fn download_single_file(
     if let Some(extract_dir) = task.extract_to {
         let dest_path = task.dest_path.clone();
         crate::io::spawn_blocking(move || -> Result<(), MdtError> {
-            let file = std::fs::File::open(&dest_path)
-                .map_err(|e| MdtError::IoError(e).context(format!("opening natives jar {}", dest_path.display())))?;
+            let file = std::fs::File::open(&dest_path).map_err(|e| {
+                MdtError::IoError(e).context(format!("opening natives jar {}", dest_path.display()))
+            })?;
             let mut archive = zip::ZipArchive::new(file)?;
 
             for i in 0..archive.len() {
@@ -511,15 +540,22 @@ async fn download_single_file(
                     continue;
                 }
 
-                let out_path = extract_dir.join(&name);
+                // A natives JAR is third-party input: reject absolute paths, `..` components,
+                // Windows drive/ADS prefixes and NUL bytes before writing anything. The first
+                // unsafe entry aborts the extraction.
+                let out_path = crate::safe_path::validate_extract_path(&extract_dir, &name)?;
                 if let Some(p) = out_path.parent() {
                     std::fs::create_dir_all(p)?;
                 }
+                // `File::create` follows links and would write through a planted symlink.
+                crate::safe_path::reject_symlink_destination(&out_path)?;
 
-                let mut out_file = std::fs::File::create(&out_path)
-                    .map_err(|e| io_error(e, format!("extracting native {}", out_path.display())))?;
-                std::io::copy(&mut entry, &mut out_file)
-                    .map_err(|e| io_error(e, format!("extracting native {}", out_path.display())))?;
+                let mut out_file = std::fs::File::create(&out_path).map_err(|e| {
+                    io_error(e, format!("extracting native {}", out_path.display()))
+                })?;
+                std::io::copy(&mut entry, &mut out_file).map_err(|e| {
+                    io_error(e, format!("extracting native {}", out_path.display()))
+                })?;
             }
             Ok(())
         })
@@ -537,25 +573,53 @@ fn maven_file_name(path: &str) -> &str {
 }
 
 /// Build download tasks from a parsed version JSON (client JAR, libraries, asset index).
-pub fn build_tasks_from_version_json(version_json: &VersionJson, root_dir: &Path) -> Vec<DownloadTask> {
+pub fn build_tasks_from_version_json(
+    version_json: &VersionJson,
+    root_dir: &Path,
+) -> Vec<DownloadTask> {
     let mut tasks = Vec::new();
     let by = format!("Minecraft {}", version_json.id);
+    let libraries_dir = root_dir.join("libraries");
+
+    // A version JSON is remote input. Every task is admitted only when its SHA-1 is a real digest,
+    // its URL is http(s), and its Maven-relative path stays inside `libraries/` — otherwise the
+    // downloader would happily verify nothing and write wherever the manifest says.
+    let push = |tasks: &mut Vec<DownloadTask>,
+                url: &str,
+                dest_path: PathBuf,
+                sha1: &str,
+                size: u64,
+                label: Option<String>,
+                extract_to: Option<PathBuf>| {
+        if !is_sha1_hex(sha1) || !is_safe_http_url(url) {
+            return;
+        }
+        tasks.push(DownloadTask {
+            url: url.to_string(),
+            dest_path,
+            sha1: sha1.to_string(),
+            size,
+            extract_to,
+            label,
+            by: Some(by.clone()),
+        });
+    };
 
     // 1. client.jar
     if let Some(downloads) = &version_json.downloads {
         if let Some(client) = downloads.get("client") {
-            tasks.push(DownloadTask {
-                url: client.url.clone(),
-                dest_path: root_dir
+            push(
+                &mut tasks,
+                &client.url,
+                root_dir
                     .join("versions")
                     .join(&version_json.id)
                     .join(format!("{}.jar", version_json.id)),
-                sha1: client.sha1.clone(),
-                size: client.size,
-                extract_to: None,
-                label: Some("client.jar".to_string()),
-                by: Some(by.clone()),
-            });
+                &client.sha1,
+                client.size,
+                Some("client.jar".to_string()),
+                None,
+            );
         }
     }
 
@@ -573,15 +637,17 @@ pub fn build_tasks_from_version_json(version_json: &VersionJson, root_dir: &Path
 
         if let Some(artifact) = &lib.downloads.artifact {
             if let Some(path) = &artifact.path {
-                tasks.push(DownloadTask {
-                    url: artifact.url.clone(),
-                    dest_path: root_dir.join("libraries").join(path),
-                    sha1: artifact.sha1.clone(),
-                    size: artifact.size,
-                    extract_to: None,
-                    label: Some(maven_file_name(path).to_string()),
-                    by: Some(by.clone()),
-                });
+                if let Ok(dest) = crate::safe_path::validate_extract_path(&libraries_dir, path) {
+                    push(
+                        &mut tasks,
+                        &artifact.url,
+                        dest,
+                        &artifact.sha1,
+                        artifact.size,
+                        Some(maven_file_name(path).to_string()),
+                        None,
+                    );
+                }
             }
         }
 
@@ -600,15 +666,18 @@ pub fn build_tasks_from_version_json(version_json: &VersionJson, root_dir: &Path
 
             if let Some(art) = native_artifact {
                 if let Some(path) = &art.path {
-                    tasks.push(DownloadTask {
-                        url: art.url.clone(),
-                        dest_path: root_dir.join("libraries").join(path),
-                        sha1: art.sha1.clone(),
-                        size: art.size,
-                        extract_to: Some(natives_dir.clone()),
-                        label: Some(maven_file_name(path).to_string()),
-                        by: Some(by.clone()),
-                    });
+                    if let Ok(dest) = crate::safe_path::validate_extract_path(&libraries_dir, path)
+                    {
+                        push(
+                            &mut tasks,
+                            &art.url,
+                            dest,
+                            &art.sha1,
+                            art.size,
+                            Some(maven_file_name(path).to_string()),
+                            Some(natives_dir.clone()),
+                        );
+                    }
                 }
             }
         }
@@ -624,10 +693,14 @@ pub fn build_tasks_from_version_json(version_json: &VersionJson, root_dir: &Path
 pub fn build_tasks_from_assets(objects: &[AssetObject], objects_dir: &Path) -> Vec<DownloadTask> {
     objects
         .iter()
+        .filter(|object| is_sha1_hex(&object.hash))
         .map(|object| {
             let prefix = &object.hash[..2];
             DownloadTask {
-                url: format!("https://resources.download.minecraft.net/{prefix}/{}", object.hash),
+                url: format!(
+                    "https://resources.download.minecraft.net/{prefix}/{}",
+                    object.hash
+                ),
                 dest_path: objects_dir.join(prefix).join(&object.hash),
                 sha1: object.hash.clone(),
                 size: object.size,
@@ -641,7 +714,10 @@ pub fn build_tasks_from_assets(objects: &[AssetObject], objects_dir: &Path) -> V
 }
 
 /// Build download tasks for every asset object in an asset index.
-pub fn build_tasks_from_asset_index(asset_index: &AssetIndex, root_dir: &Path) -> Vec<DownloadTask> {
+pub fn build_tasks_from_asset_index(
+    asset_index: &AssetIndex,
+    root_dir: &Path,
+) -> Vec<DownloadTask> {
     let objects: Vec<AssetObject> = asset_index.objects.values().cloned().collect();
     build_tasks_from_assets(&objects, &root_dir.join("assets").join("objects"))
 }
@@ -655,9 +731,9 @@ mod tests {
         download_from_candidates, download_from_url, evaluate_rules, execute_downloads,
         fallback_urls, DownloadTask, OsRule, Rule,
     };
-    use crate::customize::{ProgressReporter, StderrReporter};
     #[cfg(feature = "tokio")]
     use crate::customize::HttpDownloader;
+    use crate::customize::{ProgressReporter, StderrReporter};
     use crate::error::MdtError;
     use crate::mirror::Mirror;
     use crate::urls::ManifestUrls;
@@ -665,9 +741,9 @@ mod tests {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(feature = "tokio")]
+    #[cfg(feature = "tokio")]
     use wiremock::matchers::{method, path};
-#[cfg(feature = "tokio")]
+    #[cfg(feature = "tokio")]
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -695,7 +771,7 @@ mod tests {
 
     /// A downloader over an HTTP client that ignores any system proxy, so tests always reach the
     /// local mock server (reqwest 0.13 otherwise routes through the OS proxy, which 404s `127.0.0.1`).
-#[cfg(feature = "tokio")]
+    #[cfg(feature = "tokio")]
     fn test_client() -> HttpDownloader {
         HttpDownloader::new(reqwest::Client::builder().no_proxy().build().unwrap())
     }
@@ -765,7 +841,7 @@ mod tests {
     // ===== download_from_url =====
 
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
     async fn download_from_url_writes_and_verifies() {
         let server = MockServer::start().await;
         let content = b"hello mdt, this is a jar".to_vec();
@@ -786,7 +862,7 @@ mod tests {
     }
 
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
     async fn download_from_url_403_is_network_error() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -800,12 +876,14 @@ mod tests {
         let task = test_task(&format!("{}/deny.jar", server.uri()), &dest, &content);
         let http = test_client();
 
-        let err = download_from_url(&task, &task.url, &http).await.unwrap_err();
+        let err = download_from_url(&task, &task.url, &http)
+            .await
+            .unwrap_err();
         assert!(matches!(err, MdtError::NetworkError(_)), "got {err:?}");
     }
 
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
     async fn download_from_url_checksum_mismatch_removes_file() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -819,15 +897,20 @@ mod tests {
         let task = test_task(&format!("{}/tampered.jar", server.uri()), &dest, &content);
         let http = test_client();
 
-        let err = download_from_url(&task, &task.url, &http).await.unwrap_err();
-        assert!(matches!(err, MdtError::ChecksumMismatch { .. }), "got {err:?}");
+        let err = download_from_url(&task, &task.url, &http)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MdtError::ChecksumMismatch { .. }),
+            "got {err:?}"
+        );
         assert!(!dest.exists(), "corrupt file should be removed");
     }
 
     // ===== download_from_candidates (fallback loop) =====
 
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
     async fn download_candidates_falls_back_after_403() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -850,14 +933,16 @@ mod tests {
         ];
         let http = test_client();
 
-        download_from_candidates(&task, &candidates, &http).await.unwrap();
+        download_from_candidates(&task, &candidates, &http)
+            .await
+            .unwrap();
 
         assert_eq!(std::fs::read(&dest).unwrap(), content);
         let _ = std::fs::remove_file(&dest);
     }
 
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
     async fn download_candidates_falls_back_after_checksum_mismatch() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -880,14 +965,16 @@ mod tests {
         ];
         let http = test_client();
 
-        download_from_candidates(&task, &candidates, &http).await.unwrap();
+        download_from_candidates(&task, &candidates, &http)
+            .await
+            .unwrap();
 
         assert_eq!(std::fs::read(&dest).unwrap(), content);
         let _ = std::fs::remove_file(&dest);
     }
 
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
     async fn download_candidates_returns_last_error_when_all_fail() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -910,27 +997,31 @@ mod tests {
         ];
         let http = test_client();
 
-        let err = download_from_candidates(&task, &candidates, &http).await.unwrap_err();
+        let err = download_from_candidates(&task, &candidates, &http)
+            .await
+            .unwrap_err();
         assert!(matches!(err, MdtError::NetworkError(_)), "got {err:?}");
         assert!(!dest.exists(), "no partial file should remain");
     }
 
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
     async fn download_candidates_empty_list_is_invalid_manifest() {
         let dest = unique_path("cands-empty");
         let content = b"x".to_vec();
         let task = test_task("https://example.invalid/lib.jar", &dest, &content);
         let http = test_client();
 
-        let err = download_from_candidates(&task, &[], &http).await.unwrap_err();
+        let err = download_from_candidates(&task, &[], &http)
+            .await
+            .unwrap_err();
         assert!(matches!(err, MdtError::InvalidManifest(_)), "got {err:?}");
     }
 
     // ===== execute_downloads (concurrency path) =====
 
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
     async fn execute_downloads_downloads_and_verifies_concurrently() {
         let server = MockServer::start().await;
         let content_a = b"asset a".to_vec();
@@ -954,9 +1045,16 @@ mod tests {
         let urls = ManifestUrls::try_new(&Mirror::Mojang).unwrap();
         let http = test_client();
 
-        execute_downloads(&http, vec![task_a, task_b], 2, &Mirror::Mojang, &urls, &StderrReporter::default())
-            .await
-            .unwrap();
+        execute_downloads(
+            &http,
+            vec![task_a, task_b],
+            2,
+            &Mirror::Mojang,
+            &urls,
+            &StderrReporter::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(std::fs::read(&dest_a).unwrap(), content_a);
         assert_eq!(std::fs::read(&dest_b).unwrap(), content_b);
@@ -965,13 +1063,20 @@ mod tests {
     }
 
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
     async fn execute_downloads_empty_tasks_is_error() {
         let urls = ManifestUrls::try_new(&Mirror::Mojang).unwrap();
         let http = test_client();
-        let err = execute_downloads(&http, vec![], 3, &Mirror::Mojang, &urls, &StderrReporter::default())
-            .await
-            .unwrap_err();
+        let err = execute_downloads(
+            &http,
+            vec![],
+            3,
+            &Mirror::Mojang,
+            &urls,
+            &StderrReporter::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, MdtError::InvalidManifest(_)), "got {err:?}");
     }
 
@@ -985,7 +1090,10 @@ mod tests {
             self.events.lock().unwrap().push(format!("status:{line}"));
         }
         fn progress(&self, done: usize, total: usize) {
-            self.events.lock().unwrap().push(format!("progress:{done}/{total}"));
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("progress:{done}/{total}"));
         }
         fn progress_bytes(&self, done: usize, total: usize, remaining: u64) {
             self.events
@@ -993,16 +1101,110 @@ mod tests {
                 .unwrap()
                 .push(format!("progress_bytes:{done}/{total}/{remaining}"));
         }
-        fn summary(&self, count: usize, bytes: u64, _elapsed: std::time::Duration, _largest: Option<(&str, u64)>) {
-            self.events.lock().unwrap().push(format!("summary:{count}/{bytes}"));
+        fn summary(
+            &self,
+            count: usize,
+            bytes: u64,
+            _elapsed: std::time::Duration,
+            _largest: Option<(&str, u64)>,
+        ) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("summary:{count}/{bytes}"));
         }
         fn finish(&self) {
             self.events.lock().unwrap().push("finish".to_string());
         }
+        fn debug(&self, line: &str) {
+            self.events.lock().unwrap().push(format!("debug:{line}"));
+        }
+    }
+
+    /// A transport that always fails, so the soft-failure path can be tested without a network.
+    #[cfg(feature = "tokio")]
+    struct FailingDownloader;
+
+    #[cfg(feature = "tokio")]
+    impl crate::customize::Downloader for FailingDownloader {
+        fn download<'a>(
+            &'a self,
+            _url: &'a str,
+            _dest: &'a Path,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), MdtError>> + Send + 'a>>
+        {
+            Box::pin(async {
+                Err(MdtError::IoError(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "access is denied",
+                )))
+            })
+        }
+
+        fn fetch<'a>(
+            &'a self,
+            _url: &'a str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<String, MdtError>> + Send + 'a>,
+        > {
+            Box::pin(async { Err(MdtError::InvalidManifest("unused in this test".to_string())) })
+        }
     }
 
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
+    async fn soft_failed_download_records_reason_and_reports_redacted_debug() {
+        let url = "https://alice:hunter2@mirror.example/client.jar";
+        let dest = unique_path("soft-fail");
+        let mut task = test_task(url, &dest, b"x");
+        task.sha1 = "0".repeat(40);
+
+        let urls = ManifestUrls::try_new(&Mirror::Mojang).unwrap();
+        let reporter = CollectingReporter::default();
+
+        let err = execute_downloads(
+            &FailingDownloader,
+            vec![task],
+            1,
+            &Mirror::Mojang,
+            &urls,
+            &reporter,
+        )
+        .await
+        .expect_err("every attempt fails, so the batch reports a partial failure");
+
+        match err {
+            MdtError::PartialDownloadFailed(failures) => {
+                assert_eq!(failures.len(), 1, "{failures:?}");
+                assert_eq!(failures[0].url, url);
+                assert!(
+                    failures[0].reason.contains("access is denied"),
+                    "reason must carry the underlying error: {}",
+                    failures[0].reason
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let events = reporter.events.lock().unwrap();
+        let debug: Vec<&str> = events
+            .iter()
+            .filter_map(|e| e.strip_prefix("debug:"))
+            .collect();
+        assert_eq!(debug.len(), 1, "{events:?}");
+        assert!(debug[0].contains("Failed to download"), "{}", debug[0]);
+        assert!(debug[0].contains("access is denied"), "{}", debug[0]);
+        assert!(
+            !debug[0].contains("hunter2") && !debug[0].contains("alice"),
+            "the debug line leaked the credential: {}",
+            debug[0]
+        );
+
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
     async fn execute_downloads_reports_through_custom_reporter() {
         let server = MockServer::start().await;
         let content = b"asset".to_vec();
@@ -1027,11 +1229,122 @@ mod tests {
             .unwrap();
 
         let events = reporter.events.lock().unwrap();
-        assert!(events.iter().any(|e| e == "status:Downloaded a.bin by Minecraft 1.20.1"), "{events:?}");
-        assert!(events.iter().any(|e| e == "progress_bytes:1/1/0"), "{events:?}");
+        assert!(
+            events
+                .iter()
+                .any(|e| e == "status:Downloaded a.bin by Minecraft 1.20.1"),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|e| e == "progress_bytes:1/1/0"),
+            "{events:?}"
+        );
         assert!(events.iter().any(|e| e == "summary:1/5"), "{events:?}");
         assert!(events.iter().any(|e| e == "finish"), "{events:?}");
 
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    // ===== natives extraction (Zip Slip) =====
+
+    #[cfg(all(feature = "tokio", not(feature = "minimal")))]
+    /// Build ZIP bytes in memory containing exactly `entries`.
+    fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut buf);
+            for (name, data) in entries {
+                writer
+                    .start_file(*name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                writer.write_all(data).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    #[cfg(all(feature = "tokio", not(feature = "minimal")))]
+    /// Serve `jar` over a mock server and run one download task with natives extraction enabled.
+    async fn run_natives_extract(jar: Vec<u8>, natives: &Path) -> (Result<(), MdtError>, PathBuf) {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/natives.jar"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(jar.clone()))
+            .mount(&server)
+            .await;
+
+        let dest = unique_path("natives-jar");
+        let mut task = test_task(&format!("{}/natives.jar", server.uri()), &dest, &jar);
+        task.extract_to = Some(natives.to_path_buf());
+
+        let urls = ManifestUrls::try_new(&Mirror::Mojang).unwrap();
+        let http = test_client();
+        let reporter = CollectingReporter::default();
+        let result =
+            execute_downloads(&http, vec![task], 1, &Mirror::Mojang, &urls, &reporter).await;
+        (result, dest)
+    }
+
+    #[cfg(all(feature = "tokio", not(feature = "minimal")))]
+    #[tokio::test]
+    async fn extract_natives_rejects_zip_slip_entry() {
+        // Negative test: `../escape.txt` would be written two levels above the natives directory.
+        let dir = tempfile::tempdir().unwrap();
+        let natives = dir
+            .path()
+            .join("versions")
+            .join("1.20.1")
+            .join("1.20.1-natives");
+        let jar = zip_bytes(&[("../escape.txt", b"pwned")]);
+
+        let (result, dest) = run_natives_extract(jar, &natives).await;
+
+        let err = result.expect_err("zip slip must be rejected");
+        assert!(
+            matches!(err, MdtError::UnsafeArchivePath { .. }),
+            "got {err:?}"
+        );
+        assert!(
+            !dir.path().join("versions").join("escape.txt").exists(),
+            "the traversal target must not be created"
+        );
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    #[cfg(all(feature = "tokio", not(feature = "minimal")))]
+    #[tokio::test]
+    async fn extract_natives_rejects_absolute_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let natives = dir.path().join("natives");
+        let jar = zip_bytes(&[("/tmp/mdt-natives-escape.txt", b"pwned")]);
+
+        let (result, dest) = run_natives_extract(jar, &natives).await;
+
+        let err = result.expect_err("absolute entry must be rejected");
+        assert!(
+            matches!(err, MdtError::UnsafeArchivePath { .. }),
+            "got {err:?}"
+        );
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    #[cfg(all(feature = "tokio", not(feature = "minimal")))]
+    #[tokio::test]
+    async fn extract_natives_writes_benign_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let natives = dir.path().join("natives");
+        let jar = zip_bytes(&[("liblwjgl.so", b"native-bytes")]);
+
+        let (result, dest) = run_natives_extract(jar, &natives).await;
+
+        result.unwrap();
+        assert_eq!(
+            std::fs::read(natives.join("liblwjgl.so")).unwrap(),
+            b"native-bytes"
+        );
         let _ = std::fs::remove_file(&dest);
     }
 
@@ -1097,7 +1410,10 @@ mod tests {
             os: None,
             features: None,
         };
-        assert!(!evaluate_rules(&Some(vec![allow.clone(), disallow.clone()])));
+        assert!(!evaluate_rules(&Some(vec![
+            allow.clone(),
+            disallow.clone()
+        ])));
         assert!(evaluate_rules(&Some(vec![disallow, allow])));
     }
 }

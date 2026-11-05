@@ -11,13 +11,15 @@ use crate::modloader::ModLoader;
 use crate::registry;
 use crate::urls::ManifestUrls;
 use crate::virtual_dir::VirtualDir;
+use sha1::Sha1;
+use std::path::PathBuf;
 
 use super::version_json::{
     download_library, read_vanilla_launch_args, swap_loader_json_in_place, GeneratedLibrary,
     GeneratedVersionJson,
 };
 use super::{
-    dedup_urls, download_to_file_from_candidates, libraries_dir, library_path_from_name,
+    dedup_urls, download_to_file_from_candidates_reported, libraries_dir, library_path_from_name,
     loader_version_id, target_version_dir, InstallMethod, InstallRequest, InstalledVersion,
 };
 
@@ -37,14 +39,38 @@ pub async fn install(
     let file = format!("{}/liteloader-{}.jar", req.mc_version, req.loader_version);
     let mirrored = urls.apply_mirror(&format!("{}/{}", urls.liteloader_base, file), &req.mirror);
     // Mirror first, official as fallback.
-    let official = format!("{}/{}", ManifestUrls::try_new(&Mirror::Mojang)?.liteloader_base, file);
+    let official = format!(
+        "{}/{}",
+        ManifestUrls::try_new(&Mirror::Mojang)?.liteloader_base,
+        file
+    );
     let candidates = dedup_urls(&[mirrored.clone(), official]);
-    if !cached.exists() {
-        download_to_file_from_candidates(downloader, &candidates, &cached).await?;
+    // Never trust a cached JAR because a file happens to exist: a planted or half-written
+    // `liteloader-*.jar` would be mounted straight into `libraries/`. The cache is reused only when
+    // it matches the SHA-1 persisted next to it; otherwise it is re-downloaded and re-hashed.
+    let checksum_path = PathBuf::from(format!("{}.checksum", cached.display()));
+    let cached_ok = super::read_checksum_sidecar(&checksum_path)
+        .is_some_and(|expected| super::file_matches(&cached, Some(&expected)));
+    if !cached_ok {
+        let _ = crate::io::remove_file(&cached).await;
+        download_to_file_from_candidates_reported(
+            downloader,
+            &candidates,
+            &cached,
+            req.reporter.as_ref(),
+        )
+        .await?;
+        if let Some(hash) = super::compute_file_hash::<Sha1>(&cached) {
+            crate::io::write(&checksum_path, format!("{hash}\n")).await?;
+        }
     }
-    VirtualDir::new(&cached, &liteloader_dest).mount().await?;
-    req.reporter
-        .status(&format!("Downloaded liteloader-{}.jar by LiteLoader {}", req.loader_version, req.loader_version));
+    VirtualDir::new(&cached, &liteloader_dest)
+        .mount_with_reporter(req.reporter.as_ref())
+        .await?;
+    req.reporter.status(&format!(
+        "Downloaded liteloader-{}.jar by LiteLoader {}",
+        req.loader_version, req.loader_version
+    ));
 
     // 2. Download LaunchWrapper and ASM (required at runtime).
     let reporter = req.reporter.as_ref();
@@ -89,8 +115,14 @@ pub async fn install(
         minecraft_arguments: Some(args),
         libraries: vec![
             GeneratedLibrary::direct(&liteloader_name, &liteloader_path, &mirrored),
-            GeneratedLibrary::maven("net.minecraft:launchwrapper:1.12", "https://libraries.minecraft.net/")?,
-            GeneratedLibrary::maven("org.ow2.asm:asm-all:5.2", "https://libraries.minecraft.net/")?,
+            GeneratedLibrary::maven(
+                "net.minecraft:launchwrapper:1.12",
+                "https://libraries.minecraft.net/",
+            )?,
+            GeneratedLibrary::maven(
+                "org.ow2.asm:asm-all:5.2",
+                "https://libraries.minecraft.net/",
+            )?,
         ],
     };
 

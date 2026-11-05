@@ -147,7 +147,8 @@ async fn fetch_text(
             Err(e) => last = Some(e),
         }
     }
-    Err(last.unwrap_or_else(|| MdtError::InvalidManifest(format!("no reachable mirror for {label}"))))
+    Err(last
+        .unwrap_or_else(|| MdtError::InvalidManifest(format!("no reachable mirror for {label}"))))
 }
 
 /// Fetch the Minecraft version manifest.
@@ -182,8 +183,10 @@ pub async fn fetch_version_json(
     let urls = ManifestUrls::try_new(mirror)?;
     let version_url = urls.apply_mirror(&entry.url, mirror);
     let text = downloader.fetch(&version_url).await?;
-    let version_json: crate::downloader::VersionJson = serde_json::from_str(&text)
-        .map_err(|e| MdtError::JsonParseError(e).context(format!("parsing version JSON for {version}")))?;
+    let version_json: crate::downloader::VersionJson =
+        serde_json::from_str(&text).map_err(|e| {
+            MdtError::JsonParseError(e).context(format!("parsing version JSON for {version}"))
+        })?;
     Ok((text, version_json))
 }
 
@@ -254,7 +257,12 @@ async fn fetch_liteloader_as(
     match mirror {
         // Custom mirrors are assumed to serve the official Maven-XML format, like Mojang.
         Mirror::Mojang | Mirror::Custom(_) => {
-            let text = fetch_text(downloader, &[urls.liteloader.as_str()], "LiteLoader manifest").await?;
+            let text = fetch_text(
+                downloader,
+                &[urls.liteloader.as_str()],
+                "LiteLoader manifest",
+            )
+            .await?;
             let meta: MavenMetadata = quick_xml::de::from_str(&text)?;
             Ok(meta
                 .versioning
@@ -273,7 +281,12 @@ async fn fetch_liteloader_as(
                 .collect())
         }
         Mirror::BMCLAPI => {
-            let text = fetch_text(downloader, &[urls.liteloader.as_str()], "LiteLoader manifest").await?;
+            let text = fetch_text(
+                downloader,
+                &[urls.liteloader.as_str()],
+                "LiteLoader manifest",
+            )
+            .await?;
             let entries: Vec<BmclapiLiteLoaderItem> = serde_json::from_str(&text)?;
             Ok(entries
                 .into_iter()
@@ -350,8 +363,18 @@ pub fn loader_versions_from_data(
                 })
                 .collect()
         }
-        ModLoader::Fabric => data.fabric.loader.iter().map(|l| l.version.clone()).collect(),
-        ModLoader::Quilt => data.quilt.loader.iter().map(|l| l.version.clone()).collect(),
+        ModLoader::Fabric => data
+            .fabric
+            .loader
+            .iter()
+            .map(|l| l.version.clone())
+            .collect(),
+        ModLoader::Quilt => data
+            .quilt
+            .loader
+            .iter()
+            .map(|l| l.version.clone())
+            .collect(),
         ModLoader::Neoforge => {
             let prefix = neoforge_mc_prefix(mc_version);
             data.neoforge
@@ -427,18 +450,18 @@ mod tests {
     use super::*;
     #[cfg(feature = "tokio")]
     use crate::customize::HttpDownloader;
-#[cfg(feature = "tokio")]
+    #[cfg(feature = "tokio")]
     use wiremock::matchers::{method, path};
-#[cfg(feature = "tokio")]
+    #[cfg(feature = "tokio")]
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-#[cfg(feature = "tokio")]
+    #[cfg(feature = "tokio")]
     fn test_client() -> HttpDownloader {
         HttpDownloader::new(reqwest::Client::builder().no_proxy().build().unwrap())
     }
 
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
     async fn fetch_text_falls_back_between_candidates() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -464,23 +487,44 @@ mod tests {
     #[test]
     fn latest_stable_loader_version_prefers_stable_and_falls_back() {
         let entries = vec![
-            LoaderVersionEntry { version: "0.16.0".into(), stable: false },
-            LoaderVersionEntry { version: "0.15.11".into(), stable: true },
-            LoaderVersionEntry { version: "0.15.10".into(), stable: true },
+            LoaderVersionEntry {
+                version: "0.16.0".into(),
+                stable: false,
+            },
+            LoaderVersionEntry {
+                version: "0.15.11".into(),
+                stable: true,
+            },
+            LoaderVersionEntry {
+                version: "0.15.10".into(),
+                stable: true,
+            },
         ];
-        assert_eq!(latest_stable_loader_version(&entries), Some("0.15.11".to_string()));
+        assert_eq!(
+            latest_stable_loader_version(&entries),
+            Some("0.15.11".to_string())
+        );
 
         let all_unstable = vec![
-            LoaderVersionEntry { version: "0.16.0".into(), stable: false },
-            LoaderVersionEntry { version: "0.15.11".into(), stable: false },
+            LoaderVersionEntry {
+                version: "0.16.0".into(),
+                stable: false,
+            },
+            LoaderVersionEntry {
+                version: "0.15.11".into(),
+                stable: false,
+            },
         ];
-        assert_eq!(latest_stable_loader_version(&all_unstable), Some("0.16.0".to_string()));
+        assert_eq!(
+            latest_stable_loader_version(&all_unstable),
+            Some("0.16.0".to_string())
+        );
 
         assert_eq!(latest_stable_loader_version(&[]), None);
     }
 
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
     async fn fetch_text_returns_last_error_when_all_candidates_fail() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -497,7 +541,9 @@ mod tests {
         let downloader = test_client();
         let a = format!("{}/a", server.uri());
         let b = format!("{}/b", server.uri());
-        let err = fetch_text(&downloader, &[a.as_str(), b.as_str()], "test").await.unwrap_err();
+        let err = fetch_text(&downloader, &[a.as_str(), b.as_str()], "test")
+            .await
+            .unwrap_err();
         assert!(matches!(err, MdtError::NetworkError(_)), "got {err:?}");
     }
 }

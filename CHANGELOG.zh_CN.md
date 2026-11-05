@@ -1,5 +1,35 @@
 # 更新日志
 
+## [0.7.0] | 安全加固与可观测性重构
+
+> [!IMPORTANT]
+> 本次只有一处破坏性变更：`MdtError::PartialDownloadFailed` 的载荷由 `Vec<String>` 改为
+> `Vec<FailedDownload>`（见第一条）。其余改动全部是增量式的。
+
+- **破坏性变更——`PartialDownloadFailed` 现在携带失败原因**：变体改为 `PartialDownloadFailed(Vec<FailedDownload>)`，`FailedDownload { url, reason }` 为每个文件保留最后一次错误信息。上层终于可以区分「镜像回了 404」和「本地磁盘写满了」，而不再只看到一个光秃秃的 URL。原始 URL 仍然保留，供重试等程序化用途；`Display` 与 `Debug` 都会对其 userinfo 脱敏。
+
+- **Zip Slip 防御**：`unzip_jar` 与原生库解压现在都会先过一遍 `safe_path::validate_extract_path`，之后才碰文件系统。绝对路径、任意分隔符下的 `..` 组件、Windows 盘符前缀、NTFS 备用数据流（`file.txt:hidden`）、NUL 字节，以及（仅在 Windows 上）`CON`、`COM1` 这类设备名一律拒绝；第一个非法条目就会以新增的 `MdtError::UnsafeArchivePath { entry, reason }` 中断整次解压，而不是悄悄跳过。目标路径若已存在且是软链接，同样拒绝写入。
+
+- **物理拷贝 fallback 不再被软链接套走**：虚拟目录挂载从 hardlink/symlink 退化到物理拷贝时，目标路径改用 `symlink_metadata`（绝不用 `metadata`）检查，命中软链接直接拒绝并报 `Security: Symlink escape blocked`；文件创建改用 `create_new`（新增 `io::copy_create_new`），只要该路径上已有任何东西（包括软链接）就会原子失败。这条路径上不再使用 `fs::copy` / `File::create`。
+
+- **凭证脱敏**：新增 `redact_credentials`（独立的 `security` 模块，并由 `customize` 重新导出，原有导入路径照旧可用），把 `scheme://user:pass@host` 变成 `scheme://***:***@host`。它幂等、对 UTF-8 安全、复杂度线性，且不碰路径与查询串（`?token=` 属于资源本身，无法与正常参数区分）。它被施加在唯一出口 `customize::debug_line` 以及 `FailedDownload` 的 `Display`/`Debug` 上——因此带口令的镜像 URL 不可能经由 MDT 落进启动器日志。
+
+- **`ProgressReporter::debug`**：新增方法，默认空实现，现有 reporter 无需改动即可编译。`StderrReporter` 会以 `[mdt] …` 的形式把它打印在固定的进度行之上；库内所有 `eprintln!` 现在都走这条通道，启动器终于可以拦截或静默 MDT 的内部追踪，而不是被迫接受直接写 stderr 的日志。公共自由函数签名一律不变（内部改走新增的 `*_reported` 变体并传入 `NoopReporter`），需要接管日志请用增量的 `mount_all_with_reporter` 与 `VirtualDir::mount_with_reporter`。
+
+- **运行时镜像覆盖可以热重载**：`RUNTIME_PROVIDERS` 由 `OnceLock` 换成 `RwLock<Option<…>>`，加载失败不再被永久缓存。新增 `reload_runtime_providers()`（失败返回带类型的 `MdtError::InvalidProviderConfig`）与 `runtime_providers_error()`，长生命周期的启动器改完 `providers.runtime.toml` 后无需重启即可生效。
+
+- **修复——`providers.runtime.toml` 此前从未被正确读取**：旧实现用 `str::parse::<toml::Value>()` 解析，而它解析的是单个 TOML **值**而非文档，于是任何真实的 `[section]` 文件都会报 `unexpected content, expected nothing`，覆盖表被静默留空。现已改为 `toml::from_str::<toml::Table>`。
+
+- **镜像改写改为严格前缀匹配**：`apply_mirror` / `apply_maven_mirror` 不再使用 `String::replace`。只有当 URL 以规则的 `from` 为前缀、且前缀在 **URL 边界**上收尾时才会改写，因此 `https://piston-meta.mojang.com` 不会再误伤 `https://piston-meta.mojang.com.evil/…`，也不会改写别的站点查询串里嵌着的 Mojang URL。拼接时保证只留一个分隔符（不会出现 `//`，也不会粘成 `mavencom/x.jar`）；`maven_exclude` 改为按 URL 的 host（精确或子域）匹配，而不是按整条 URL 的文本匹配。
+
+- **清单信任边界**：只有 SHA-1 是真正的 40 位摘要、URL 为 `http(s)`、且 Maven 相对路径不会逃出 `libraries/` 的条目才会生成下载任务（`is_sha1_hex`、`is_safe_http_url`、`validate_extract_path`），其余条目直接丢弃而不是「不校验就下载」。asset index 描述符（`id`、`sha1`、`url`）在变成文件名或缓存键之前先校验，`AssetRegistry::load` 拒绝把路径当 `index_id`；加载器 profile 里库的 `url` 不是 `http(s)` 时直接报错（SSRF）。
+
+- **缓存命中不再等于「文件存在」**：LiteLoader 的 JAR、`libraries/` 下的副本以及 `download_artifact_verified` 的快速路径，都必须匹配持久化的 SHA-1 sidecar；无法验证的文件会被重新下载并重新计算哈希，而不是直接挂载。快速路径在目标已匹配时直接返回，省掉缓存查询与拷贝。
+
+- **解压之外的路径也不再跟随软链接**：`copy_dir_sync` 拒绝源或目标处的软链接，并用 `create_new` 写副本（不再用 `fs::copy`）；`swap_loader_json_in_place` 与 `read_vanilla_launch_args` 遇到软链接的版本 JSON 直接拒绝；`object_path` 把过短/非法的哈希隔离到 `invalid/` 下，而不是在 `&hash[..2]` 上 panic；`sync` 改为依赖下载器那一次 size+SHA-1 预检，不再对 registry 副本重复全量哈希。
+
+- **内部**：`tempfile` 加入 dev-dependencies。新增一批负向测试，覆盖 zip-slip 条目、被预置的与悬空的软链接、`create_new` 覆盖尝试、`..`/ADS/设备名路径、凭证泄漏的各种形状以及「修好文件后重载」。MSRV 保持 1.85 不变。
+
 ## [0.6.10] | 极简构建与纯引擎错误
 
 - **`minimal` feature**：如果你想要在环境受限的嵌入式开发中使用 MDT，那么只使用最小子集会是你不错的绝佳选择。最小子集仅包含一套极度精简化的核心引擎体验——`asset`、`registry`、`virtual_dir` 与 `dual_loader` 模块被剥离，`install_modloader` / `full_install` / `setup_dual_loader` 被禁用，下载管线中的原生库解压被跳过。这也意味着你需要自行实现一套适用于嵌入式受限环境的特定功能，例如通过 `.downloader()` 注入自定义 `Downloader`。

@@ -18,7 +18,11 @@ pub struct McVersion {
 
 impl McVersion {
     pub const fn new(major: u32, minor: u32, patch: u32) -> Self {
-        Self { major, minor, patch }
+        Self {
+            major,
+            minor,
+            patch,
+        }
     }
 
     /// Parse a version number. Returns `None` for unparseable versions (e.g. dotless
@@ -31,7 +35,11 @@ impl McVersion {
         let major = parse_leading_u32(parts.next()?)?;
         let minor = parse_leading_u32(parts.next()?)?;
         let patch = parts.next().and_then(parse_leading_u32).unwrap_or(0);
-        Some(Self { major, minor, patch })
+        Some(Self {
+            major,
+            minor,
+            patch,
+        })
     }
 }
 

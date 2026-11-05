@@ -3,7 +3,7 @@ members = ["mdt-macros"]
 
 [package]
 name = "mdt-minecraft"
-version = "0.6.10"
+version = "0.7.0"
 edition = "2021"
 rust-version = "1.85.0"
 description = "Minecraft Download Toolkit - an ergonomic, low-level library for downloading and installing Minecraft versions and mod loaders."
@@ -27,7 +27,7 @@ cli = ["tui", "dep:clap"]
 tui = ["dep:crossterm", "dep:ratatui"]
 
 [dependencies]
-mdt-macros = { version = "0.4.2", path = "mdt-macros" }
+mdt-macros = { version = "0.4.3", path = "mdt-macros" }
 tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread", "fs", "io-util", "time"], optional = true }
 reqwest = { version = "0.13.5", features = ["json", "stream"], optional = true }
 ureq = { version = "2.10", features = ["json"], optional = true }
@@ -49,4 +49,5 @@ ratatui = { version = "0.30.2", optional = true }
 
 [dev-dependencies]
 serde_json = "1.0.154"
+tempfile = "3"
 wiremock = "0.6"

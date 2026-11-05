@@ -16,8 +16,9 @@ use crate::downloader::{self, AssetIndex, AssetIndexInfo, AssetObject, DownloadT
 use crate::error::MdtError;
 use crate::mirror::Mirror;
 use crate::registry;
+use crate::security::{is_safe_http_url, is_safe_path_component, is_sha1_hex};
 use crate::urls::ManifestUrls;
-use crate::virtual_dir::{mount_all, VirtualDir, DEFAULT_MOUNT_CONCURRENCY};
+use crate::virtual_dir::{mount_all_with_reporter, VirtualDir, DEFAULT_MOUNT_CONCURRENCY};
 
 /// Default concurrency for asset downloads. Assets are many and small, so this is much higher than
 /// the conservative default used for large files like the client JAR.
@@ -47,6 +48,27 @@ impl AssetRegistry {
         urls: &ManifestUrls,
         reporter: &dyn ProgressReporter,
     ) -> Result<(), MdtError> {
+        // The index descriptor comes from the version manifest: validate it before it becomes a
+        // filename (`<id>.json`) or a cache key (`<sha1>`).
+        if !is_safe_path_component(&asset_index.id) {
+            return Err(MdtError::InvalidManifest(format!(
+                "unsafe asset index id: {:?}",
+                asset_index.id
+            )));
+        }
+        if !is_sha1_hex(&asset_index.sha1) {
+            return Err(MdtError::InvalidManifest(format!(
+                "asset index {:?} has an invalid SHA-1: {:?}",
+                asset_index.id, asset_index.sha1
+            )));
+        }
+        if !is_safe_http_url(&asset_index.url) {
+            return Err(MdtError::InvalidManifest(format!(
+                "asset index {:?} has an unsafe URL: {:?}",
+                asset_index.id, asset_index.url
+            )));
+        }
+
         let local_index = root
             .join("assets")
             .join("indexes")
@@ -54,7 +76,16 @@ impl AssetRegistry {
 
         // 1. Ensure the index JSON is on disk, via the global index cache.
         let cache_dir = registry::index_cache_dir(registry::VANILLA_SOURCE);
-        fetch_index_file(asset_index, &local_index, &cache_dir, downloader, mirror, urls, reporter).await?;
+        fetch_index_file(
+            asset_index,
+            &local_index,
+            &cache_dir,
+            downloader,
+            mirror,
+            urls,
+            reporter,
+        )
+        .await?;
 
         // 2. Parse the index and sync its assets.
         let content = crate::io::read_to_string(&local_index).await?;
@@ -65,12 +96,25 @@ impl AssetRegistry {
     }
 
     /// Load an already-downloaded asset index from `<root>/assets/indexes/<index_id>.json`.
+    ///
+    /// # Errors
+    ///
+    /// [`MdtError::InvalidManifest`] when `index_id` is not a single safe path component — a value
+    /// such as `../../../home/user/.bashrc` would otherwise read (and then trust) an arbitrary file.
     pub async fn load(
         root: &Path,
         index_id: &str,
         minecraft_version: &str,
     ) -> Result<Self, MdtError> {
-        let path = root.join("assets").join("indexes").join(format!("{index_id}.json"));
+        if !is_safe_path_component(index_id) {
+            return Err(MdtError::InvalidManifest(format!(
+                "unsafe asset index id: {index_id:?}"
+            )));
+        }
+        let path = root
+            .join("assets")
+            .join("indexes")
+            .join(format!("{index_id}.json"));
         let content = crate::io::read_to_string(&path).await?;
         let index: AssetIndex = serde_json::from_str(&content)?;
         Ok(Self::new(index, root, minecraft_version))
@@ -160,33 +204,38 @@ impl AssetRegistry {
             return Ok(());
         }
 
-        // Download whatever the global registry doesn't already hold.
-        let to_download: Vec<AssetObject> = needed
-            .iter()
-            .filter(|object| !cache_has(&self.registry_path(&object.hash), object))
-            .cloned()
-            .collect();
-
-        let download_result = if to_download.is_empty() {
-            Ok(())
-        } else {
-            let tasks = downloader::build_tasks_from_assets(&to_download, &self.registry_dir);
-            downloader::execute_downloads(downloader, tasks, ASSET_CONCURRENCY, mirror, urls, reporter).await
-        };
+        // Hand every missing object to the downloader instead of pre-hashing the registry copy
+        // here: `download_single_file` already size-checks and SHA-1-verifies the destination and
+        // skips it when it matches. Filtering with `cache_has` first would hash the same bytes a
+        // second time (the "two full SHA-1 passes" cost) for no extra safety.
+        let tasks = downloader::build_tasks_from_assets(&needed, &self.registry_dir);
+        let download_result = downloader::execute_downloads(
+            downloader,
+            tasks,
+            ASSET_CONCURRENCY,
+            mirror,
+            urls,
+            reporter,
+        )
+        .await;
 
         // Copy everything now present (and verified) in the registry into the local objects dir.
         let ready: Vec<AssetObject> = needed
             .into_iter()
             .filter(|object| cache_has(&self.registry_path(&object.hash), object))
             .collect();
-        self.copy_to_local(&ready).await?;
+        self.copy_to_local(&ready, reporter).await?;
 
         download_result
     }
 
     /// Mount verified files from the global registry into the local objects dir using the cheapest
     /// link available (hardlink > symlink > copy).
-    async fn copy_to_local(&self, objects: &[AssetObject]) -> Result<(), MdtError> {
+    async fn copy_to_local(
+        &self,
+        objects: &[AssetObject],
+        reporter: &dyn ProgressReporter,
+    ) -> Result<(), MdtError> {
         if objects.is_empty() {
             return Ok(());
         }
@@ -199,7 +248,7 @@ impl AssetRegistry {
                 )
             })
             .collect();
-        mount_all(mounts, DEFAULT_MOUNT_CONCURRENCY).await
+        mount_all_with_reporter(mounts, DEFAULT_MOUNT_CONCURRENCY, reporter).await
     }
 }
 
@@ -218,7 +267,9 @@ async fn fetch_index_file(
 
     // Warm the local index from the global cache if it's already there (hash-verified).
     if sha1_of_file(&cache_path).is_some_and(|hash| hash == asset_index.sha1) {
-        return VirtualDir::new(&cache_path, local_index).mount().await;
+        return VirtualDir::new(&cache_path, local_index)
+            .mount_with_reporter(reporter)
+            .await;
     }
 
     // Download into the global cache (SHA-1 verified by the downloader), then mount into place.
@@ -232,11 +283,22 @@ async fn fetch_index_file(
         by: None,
     };
     downloader::execute_downloads(downloader, vec![task], 1, mirror, urls, reporter).await?;
-    VirtualDir::new(&cache_path, local_index).mount().await
+    VirtualDir::new(&cache_path, local_index)
+        .mount_with_reporter(reporter)
+        .await
 }
 
 /// The content-addressed path for an object hash: `<dir>/<prefix>/<hash>`.
+///
+/// A hash that is not a 40-char SHA-1 must never be sliced or joined: `&hash[..2]` panics on a
+/// short value, and a value containing `/` or `..` would escape the cache directory. Such values
+/// are quarantined under a literal `invalid/` component instead.
 fn object_path(dir: &Path, hash: &str) -> PathBuf {
+    if !is_sha1_hex(hash) {
+        return dir
+            .join("invalid")
+            .join(hash.replace(['/', '\\', ':'], "_"));
+    }
     dir.join(&hash[..2]).join(hash)
 }
 
@@ -271,14 +333,14 @@ fn sha1_of_file(path: &Path) -> Option<String> {
 mod tests {
     #![cfg_attr(not(feature = "tokio"), allow(dead_code, unused_imports))]
     use super::*;
-    use crate::customize::StderrReporter;
     #[cfg(feature = "tokio")]
     use crate::customize::HttpDownloader;
+    use crate::customize::StderrReporter;
     use sha1::{Digest, Sha1};
     use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(feature = "tokio")]
+    #[cfg(feature = "tokio")]
     use wiremock::matchers::{method, path};
-#[cfg(feature = "tokio")]
+    #[cfg(feature = "tokio")]
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -288,7 +350,7 @@ mod tests {
         std::env::temp_dir().join(format!("mdt-asset-{tag}-{}-{n}", std::process::id()))
     }
 
-#[cfg(feature = "tokio")]
+    #[cfg(feature = "tokio")]
     fn test_client() -> HttpDownloader {
         HttpDownloader::new(reqwest::Client::builder().no_proxy().build().unwrap())
     }
@@ -300,7 +362,11 @@ mod tests {
         }
     }
 
-    fn registry(root: &Path, registry_dir: &Path, objects: Vec<(String, AssetObject)>) -> AssetRegistry {
+    fn registry(
+        root: &Path,
+        registry_dir: &Path,
+        objects: Vec<(String, AssetObject)>,
+    ) -> AssetRegistry {
         AssetRegistry::with_registry_dir(
             AssetIndex {
                 objects: objects.into_iter().collect(),
@@ -311,12 +377,16 @@ mod tests {
     }
 
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
     async fn missing_locally_lists_everything_when_cache_is_cold() {
         let root = unique_dir("cold");
         let registry_dir = unique_dir("cold-registry");
         let obj = object(b"hello world");
-        let reg = registry(&root, &registry_dir, vec![("a.png".to_string(), obj.clone())]);
+        let reg = registry(
+            &root,
+            &registry_dir,
+            vec![("a.png".to_string(), obj.clone())],
+        );
 
         let missing = reg.missing_locally().await.unwrap();
         assert_eq!(missing, vec![obj]);
@@ -326,7 +396,83 @@ mod tests {
     }
 
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
+    async fn load_rejects_an_index_id_that_traverses() {
+        // Negative test: `index_id` comes from a manifest, so it must not be able to name a path.
+        let root = unique_dir("index-id");
+        let err = match AssetRegistry::load(&root, "../../../etc/passwd", "1.20.1").await {
+            Ok(_) => panic!("a traversing index id must be rejected"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, MdtError::InvalidManifest(_)), "got {err:?}");
+        assert!(
+            !root.exists(),
+            "nothing may be read or created for a bad id"
+        );
+    }
+
+    #[test]
+    fn object_path_never_panics_or_escapes_the_cache() {
+        let cache = PathBuf::from("cache");
+        assert_eq!(
+            object_path(&cache, "abcdef0123456789abcdef0123456789abcdef01"),
+            cache
+                .join("ab")
+                .join("abcdef0123456789abcdef0123456789abcdef01")
+        );
+        // Short and non-hex hashes are quarantined instead of panicking on `&hash[..2]`.
+        for hostile in ["", "ab", "../../../etc/passwd", "zz/yy", "C:\\Windows"] {
+            let path = object_path(&cache, hostile);
+            assert!(path.starts_with(&cache), "{hostile:?} escaped to {path:?}");
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn fetch_and_sync_rejects_an_unsafe_asset_index() {
+        // Negative tests: unsafe id, malformed SHA-1, non-http URL.
+        let root = unique_dir("index-descriptor");
+        let http = HttpDownloader::new(reqwest::Client::new());
+        let mirror = Mirror::Mojang;
+        let urls = ManifestUrls::try_new(&mirror).unwrap();
+        let reporter = StderrReporter::default();
+        let good_sha1 = "a".repeat(40);
+
+        for (id, sha1, url) in [
+            (
+                "../../evil".to_string(),
+                good_sha1.clone(),
+                "https://example.com/i.json".to_string(),
+            ),
+            (
+                "ok".to_string(),
+                "short".to_string(),
+                "https://example.com/i.json".to_string(),
+            ),
+            (
+                "ok".to_string(),
+                good_sha1.clone(),
+                "file:///etc/passwd".to_string(),
+            ),
+        ] {
+            let index = AssetIndexInfo {
+                id,
+                sha1,
+                url,
+                size: 1,
+            };
+            let err = AssetRegistry::fetch_and_sync(
+                &root, &index, "1.20.1", &http, &mirror, &urls, &reporter,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, MdtError::InvalidManifest(_)), "got {err:?}");
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
     async fn missing_locally_skips_warm_cache_and_flags_tampered_files() {
         let root = unique_dir("warm");
         let registry_dir = unique_dir("warm-registry");
@@ -359,13 +505,17 @@ mod tests {
     }
 
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
     async fn sync_copies_from_global_registry_to_local_without_network() {
         let root = unique_dir("sync-local");
         let registry_dir = unique_dir("sync-registry");
         let content = b"asset bytes";
         let obj = object(content);
-        let reg = registry(&root, &registry_dir, vec![("a.png".to_string(), obj.clone())]);
+        let reg = registry(
+            &root,
+            &registry_dir,
+            vec![("a.png".to_string(), obj.clone())],
+        );
 
         // Pre-populate the GLOBAL registry cache with the correct file.
         let reg_path = object_path(&registry_dir, &obj.hash);
@@ -377,7 +527,9 @@ mod tests {
         let http = HttpDownloader::new(reqwest::Client::new());
         let mirror = Mirror::Mojang;
         let urls = ManifestUrls::try_new(&mirror).unwrap();
-        reg.sync(&http, &mirror, &urls, &StderrReporter::default()).await.unwrap();
+        reg.sync(&http, &mirror, &urls, &StderrReporter::default())
+            .await
+            .unwrap();
 
         let local = object_path(&root.join("assets").join("objects"), &obj.hash);
         assert_eq!(std::fs::read(&local).unwrap(), content);
@@ -387,7 +539,7 @@ mod tests {
     }
 
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
     async fn fetch_index_file_warms_local_from_global_cache() {
         let root = unique_dir("index");
         let cache_dir = unique_dir("index-cache");
@@ -408,9 +560,17 @@ mod tests {
         let http = HttpDownloader::new(reqwest::Client::new());
         let mirror = Mirror::Mojang;
         let urls = ManifestUrls::try_new(&mirror).unwrap();
-        fetch_index_file(&asset_index, &local_index, &cache_dir, &http, &mirror, &urls, &StderrReporter::default())
-            .await
-            .unwrap();
+        fetch_index_file(
+            &asset_index,
+            &local_index,
+            &cache_dir,
+            &http,
+            &mirror,
+            &urls,
+            &StderrReporter::default(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(std::fs::read(&local_index).unwrap(), content);
 
@@ -419,7 +579,7 @@ mod tests {
     }
 
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
     async fn fetch_index_file_downloads_on_cache_miss() {
         let server = MockServer::start().await;
         let content = br#"{"objects":{}}"#.to_vec();
@@ -444,9 +604,17 @@ mod tests {
         let http = test_client();
         let mirror = Mirror::Mojang;
         let urls = ManifestUrls::try_new(&mirror).unwrap();
-        fetch_index_file(&asset_index, &local_index, &cache_dir, &http, &mirror, &urls, &StderrReporter::default())
-            .await
-            .unwrap();
+        fetch_index_file(
+            &asset_index,
+            &local_index,
+            &cache_dir,
+            &http,
+            &mirror,
+            &urls,
+            &StderrReporter::default(),
+        )
+        .await
+        .unwrap();
 
         // The index lands locally AND in the global cache (keyed by its SHA-1).
         assert_eq!(std::fs::read(&local_index).unwrap(), content);

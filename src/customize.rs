@@ -16,9 +16,9 @@ use futures::StreamExt;
 #[cfg(feature = "tokio")]
 use tokio::io::AsyncWriteExt;
 
-use crate::error::MdtError;
 #[cfg(any(feature = "tokio", feature = "blocking"))]
 use crate::error::io_error;
+use crate::error::MdtError;
 
 // ===== progress reporting =====
 
@@ -35,6 +35,13 @@ pub trait ProgressReporter: Send + Sync {
     fn progress(&self, done: usize, total: usize);
     /// The current batch is finished; flush any pinned progress line.
     fn finish(&self);
+    /// A diagnostic line about MDT's internals (resolved URL, chosen fallback, skipped file, ...).
+    ///
+    /// Has an empty default so existing implementations keep compiling unchanged: a download never
+    /// fails because a reporter cannot render a trace line. Override it to surface MDT's debug
+    /// output in your own log; leave it out to keep the sink silent. Credentials embedded in URLs
+    /// are redacted by the caller (see [`redact_credentials`]).
+    fn debug(&self, _line: &str) {}
     /// A byte-aware progress update: `done` of `total` files, with the bytes still outstanding.
     ///
     /// Has an empty default so existing implementations keep compiling unchanged.
@@ -50,6 +57,28 @@ pub trait ProgressReporter: Send + Sync {
         _largest: Option<(&str, u64)>,
     ) {
     }
+}
+
+/// Emit one diagnostic line through `reporter`, redacting any credential embedded in it.
+///
+/// This is the single chokepoint every former `eprintln!` in the crate now goes through: no call
+/// site formats a debug line on its own, so the redaction cannot be forgotten.
+pub(crate) fn debug_line(reporter: &dyn ProgressReporter, line: &str) {
+    reporter.debug(&redact_credentials(line));
+}
+
+/// A [`ProgressReporter`] that discards every event.
+///
+/// Used where MDT drives a pipeline that has no user-facing sink of its own (the low-level free
+/// functions in [`crate::installer`], [`crate::virtual_dir::mount_all`]) and in tests. Pass it as
+/// the `reporter` when you want a call to stay completely silent.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopReporter;
+
+impl ProgressReporter for NoopReporter {
+    fn status(&self, _line: &str) {}
+    fn progress(&self, _done: usize, _total: usize) {}
+    fn finish(&self) {}
 }
 
 /// Format a byte count as a human-readable size, e.g. `102.5 MiB`.
@@ -78,6 +107,9 @@ pub fn format_duration(d: Duration) -> String {
         format!("{}h{}m{}s", secs / 3600, (secs % 3600) / 60, secs % 60)
     }
 }
+
+/// Re-exported from the `security` module so `mdt::customize::redact_credentials` keeps resolving.
+pub use crate::security::redact_credentials;
 
 /// The default [`ProgressReporter`]: Cargo-style output on stderr.
 ///
@@ -144,6 +176,23 @@ impl ProgressReporter for StderrReporter {
         let state = self.inner.lock().unwrap();
         if state.interactive {
             eprintln!();
+        }
+    }
+
+    /// Print a `[mdt]`-prefixed diagnostic line above the pinned progress line.
+    fn debug(&self, line: &str) {
+        let state = self.inner.lock().unwrap();
+        if state.interactive {
+            if let Some(current) = &state.line {
+                let width = current.chars().count();
+                eprint!("\r{}\r", " ".repeat(width));
+            }
+            eprintln!("[mdt] {line}");
+            if let Some(current) = &state.line {
+                eprint!("{current}");
+            }
+        } else {
+            eprintln!("[mdt] {line}");
         }
     }
 
@@ -302,11 +351,10 @@ impl Downloader for UreqDownloader {
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| io_error(e, "during download"))?;
             }
-            let mut out = std::fs::File::create(&dest)
-                .map_err(|e| io_error(e, "during download"))?;
+            let mut out =
+                std::fs::File::create(&dest).map_err(|e| io_error(e, "during download"))?;
             let mut reader = resp.into_reader();
-            std::io::copy(&mut reader, &mut out)
-                .map_err(|e| io_error(e, "during download"))?;
+            std::io::copy(&mut reader, &mut out).map_err(|e| io_error(e, "during download"))?;
             Ok(())
         })
     }
@@ -381,11 +429,64 @@ mod tests {
     fn stderr_reporter_emits_without_panicking() {
         let reporter = StderrReporter::new();
         reporter.status("hello");
+        reporter.debug("resolved https://example.com/a.jar");
         reporter.progress(1, 3);
         reporter.progress(3, 3);
         reporter.progress_bytes(1, 3, 1024);
         reporter.summary(3, 4096, Duration::from_secs(83), Some(("client.jar", 2048)));
         reporter.finish();
+    }
+
+    /// A reporter that implements only the required methods, to prove `debug` is additive.
+    struct LegacyReporter;
+
+    impl ProgressReporter for LegacyReporter {
+        fn status(&self, _line: &str) {}
+        fn progress(&self, _done: usize, _total: usize) {}
+        fn finish(&self) {}
+    }
+
+    #[test]
+    fn debug_has_a_no_op_default() {
+        // Compiles and does nothing: existing third-party reporters keep working unchanged.
+        LegacyReporter.debug("ignored");
+    }
+
+    /// The redaction cases live in `tests/redact_credentials.rs`; this pins the chokepoint that
+    /// every former `eprintln!` now goes through.
+    #[test]
+    fn debug_line_redacts_before_handing_the_line_to_the_reporter() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Capturing(Mutex<Vec<String>>);
+        impl ProgressReporter for Capturing {
+            fn status(&self, _line: &str) {}
+            fn progress(&self, _done: usize, _total: usize) {}
+            fn finish(&self) {}
+            fn debug(&self, line: &str) {
+                self.0.lock().unwrap().push(line.to_string());
+            }
+        }
+
+        let reporter = Capturing::default();
+        debug_line(
+            &reporter,
+            "GET https://alice:hunter2@mirror.example/a.jar failed",
+        );
+
+        let lines = reporter.0.lock().unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(
+            !lines[0].contains("hunter2") && !lines[0].contains("alice"),
+            "the chokepoint leaked a credential: {}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains("https://***:***@mirror.example/a.jar"),
+            "{}",
+            lines[0]
+        );
     }
 
     #[test]

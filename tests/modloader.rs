@@ -9,7 +9,7 @@ use mdt::installer::{
 };
 use mdt::manifest::{
     loader_versions_from_data, neoforge_mc_prefix, FabricVersionsList, LatestMinecraftVersion,
-    ManifestData, MavenMetadata, MavenVersions, MavenVersioning, MinecraftVersionsList,
+    ManifestData, MavenMetadata, MavenVersioning, MavenVersions, MinecraftVersionsList,
     QuiltVersionsList,
 };
 use mdt::{ManifestUrls, McVersion, Mirror, ModLoader};
@@ -56,7 +56,10 @@ fn test_mc_version_parse() {
     assert_eq!(McVersion::parse("26.3.1"), Some(McVersion::new(26, 3, 1)));
     // Suffix stripping.
     assert_eq!(McVersion::parse("1.21-rc1"), Some(McVersion::new(1, 21, 0)));
-    assert_eq!(McVersion::parse("26.3-rc-3"), Some(McVersion::new(26, 3, 0)));
+    assert_eq!(
+        McVersion::parse("26.3-rc-3"),
+        Some(McVersion::new(26, 3, 0))
+    );
     // Dotless snapshots are unparseable.
     assert_eq!(McVersion::parse("24w05a"), None);
     // New style > any old style.
@@ -105,7 +108,12 @@ fn test_installer_version_id() {
 #[test]
 fn test_maven_artifact_path() {
     assert_eq!(
-        maven_artifact_path("net.minecraftforge", "forge", "1.20.1-47.2.0", Some("installer")),
+        maven_artifact_path(
+            "net.minecraftforge",
+            "forge",
+            "1.20.1-47.2.0",
+            Some("installer")
+        ),
         "net/minecraftforge/forge/1.20.1-47.2.0/forge-1.20.1-47.2.0-installer.jar"
     );
     assert_eq!(
@@ -173,7 +181,10 @@ fn test_apply_maven_mirror() {
         format!("{M}/net/minecraftforge/forge/1.12.2-14.23.5.2859/forge-1.12.2-14.23.5.2859-universal.jar")
     );
     assert_eq!(
-        urls.apply_maven_mirror("https://files.minecraftforge.net/net/minecraftforge/forge/maven-metadata.json", &Mirror::BMCLAPI),
+        urls.apply_maven_mirror(
+            "https://files.minecraftforge.net/net/minecraftforge/forge/maven-metadata.json",
+            &Mirror::BMCLAPI
+        ),
         format!("{M}/net/minecraftforge/forge/maven-metadata.json")
     );
     assert_eq!(
@@ -196,7 +207,11 @@ fn test_apply_maven_mirror() {
 #[cfg(not(feature = "minimal"))]
 #[test]
 fn test_generated_library_maven() {
-    let lib = GeneratedLibrary::maven("net.fabricmc:fabric-loader:0.15.11", "https://maven.fabricmc.net/").unwrap();
+    let lib = GeneratedLibrary::maven(
+        "net.fabricmc:fabric-loader:0.15.11",
+        "https://maven.fabricmc.net/",
+    )
+    .unwrap();
     assert_eq!(lib.name, "net.fabricmc:fabric-loader:0.15.11");
     assert_eq!(
         lib.downloads.artifact.path,
@@ -231,12 +246,10 @@ fn test_loader_versions_forge_strips_mc_prefix() {
             },
             versions: vec![],
         },
-        forge: HashMap::from([
-            (
-                "1.20.1".to_string(),
-                vec!["1.20.1-47.2.0".to_string(), "1.20.1-47.2.1".to_string()],
-            ),
-        ]),
+        forge: HashMap::from([(
+            "1.20.1".to_string(),
+            vec!["1.20.1-47.2.0".to_string(), "1.20.1-47.2.1".to_string()],
+        )]),
         fabric: FabricVersionsList { loader: vec![] },
         quilt: QuiltVersionsList { loader: vec![] },
         neoforge: MavenMetadata {
@@ -272,7 +285,10 @@ fn test_apply_mirror_to_json() {
     let mirrored = apply_mirror_to_json(profile, &Mirror::BMCLAPI, &urls);
     let libs = mirrored["libraries"].as_array().unwrap();
     assert_eq!(libs[0]["url"], "https://bmclapi2.bangbang93.com/maven/");
-    assert_eq!(libs[1]["url"], "https://maven.quiltmc.org/repository/release/");
+    assert_eq!(
+        libs[1]["url"],
+        "https://maven.quiltmc.org/repository/release/"
+    );
 }
 
 #[test]
@@ -292,8 +308,14 @@ fn test_quilt_profile_url_fallback() {
 
 #[test]
 fn test_provider_name_resolves_builtin_name() {
-    assert_eq!(Mirror::Custom("mojang".to_string()).provider_name(), "mojang");
-    assert_eq!(Mirror::Custom("bmclapi".to_string()).provider_name(), "bmclapi");
+    assert_eq!(
+        Mirror::Custom("mojang".to_string()).provider_name(),
+        "mojang"
+    );
+    assert_eq!(
+        Mirror::Custom("bmclapi".to_string()).provider_name(),
+        "bmclapi"
+    );
 
     // A custom mirror keyed to a built-in provider name resolves to the same endpoint table.
     let via_custom = ManifestUrls::new(&Mirror::Custom("bmclapi".to_string()));
@@ -302,7 +324,10 @@ fn test_provider_name_resolves_builtin_name() {
     assert_eq!(via_custom.forge_maven, via_builtin.forge_maven);
 
     // `other()` on a custom mirror falls back to the default mirror.
-    assert_eq!(Mirror::Custom("anything".to_string()).other(), Mirror::default());
+    assert_eq!(
+        Mirror::Custom("anything".to_string()).other(),
+        Mirror::default()
+    );
 }
 
 #[cfg(not(feature = "minimal"))]

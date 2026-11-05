@@ -21,12 +21,18 @@ pub(crate) async fn read_to_string<P: AsRef<Path>>(path: P) -> std::io::Result<S
 }
 
 #[cfg(feature = "tokio")]
-pub(crate) async fn write<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> std::io::Result<()> {
+pub(crate) async fn write<P: AsRef<Path>, C: AsRef<[u8]>>(
+    path: P,
+    contents: C,
+) -> std::io::Result<()> {
     tokio::fs::write(path, contents).await
 }
 
 #[cfg(not(feature = "tokio"))]
-pub(crate) async fn write<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> std::io::Result<()> {
+pub(crate) async fn write<P: AsRef<Path>, C: AsRef<[u8]>>(
+    path: P,
+    contents: C,
+) -> std::io::Result<()> {
     std::fs::write(path, contents)
 }
 
@@ -80,13 +86,53 @@ pub(crate) async fn copy<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> std:
     std::fs::copy(from, to)
 }
 
+/// Copy `from` into a **new** `to`, never opening an existing path — and therefore never writing
+/// through a symlink planted at `to`.
+///
+/// `create_new` maps to `O_CREAT | O_EXCL` on Unix and `CREATE_NEW` on Windows; both fail
+/// atomically when anything (including a symlink) already exists at the destination. That is why
+/// this cannot be `fs::copy`, which truncates whatever the destination resolves to.
 #[cfg(all(feature = "tokio", not(feature = "minimal")))]
-pub(crate) async fn hard_link<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> std::io::Result<()> {
+pub(crate) async fn copy_create_new<P: AsRef<Path>, Q: AsRef<Path>>(
+    from: P,
+    to: Q,
+) -> std::io::Result<u64> {
+    let mut src = tokio::fs::File::open(from).await?;
+    let mut dst = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)
+        .await?;
+    tokio::io::copy(&mut src, &mut dst).await
+}
+
+/// Copy `from` into a **new** `to`, never opening an existing path.
+#[cfg(all(not(feature = "tokio"), not(feature = "minimal")))]
+pub(crate) async fn copy_create_new<P: AsRef<Path>, Q: AsRef<Path>>(
+    from: P,
+    to: Q,
+) -> std::io::Result<u64> {
+    let mut src = std::fs::File::open(from)?;
+    let mut dst = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    std::io::copy(&mut src, &mut dst)
+}
+
+#[cfg(all(feature = "tokio", not(feature = "minimal")))]
+pub(crate) async fn hard_link<P: AsRef<Path>, Q: AsRef<Path>>(
+    from: P,
+    to: Q,
+) -> std::io::Result<()> {
     tokio::fs::hard_link(from, to).await
 }
 
 #[cfg(all(not(feature = "tokio"), not(feature = "minimal")))]
-pub(crate) async fn hard_link<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> std::io::Result<()> {
+pub(crate) async fn hard_link<P: AsRef<Path>, Q: AsRef<Path>>(
+    from: P,
+    to: Q,
+) -> std::io::Result<()> {
     std::fs::hard_link(from, to)
 }
 
@@ -108,6 +154,25 @@ pub(crate) async fn metadata<P: AsRef<Path>>(path: P) -> std::io::Result<std::fs
 #[cfg(not(feature = "tokio"))]
 pub(crate) async fn metadata<P: AsRef<Path>>(path: P) -> std::io::Result<std::fs::Metadata> {
     std::fs::metadata(path)
+}
+
+/// Metadata for `path` **without** following a final symlink.
+///
+/// `metadata` dereferences the link, so it cannot tell "a regular file" from "a symlink to a
+/// regular file" — exactly the distinction a mount has to make before writing.
+#[cfg(all(feature = "tokio", not(feature = "minimal")))]
+pub(crate) async fn symlink_metadata<P: AsRef<Path>>(
+    path: P,
+) -> std::io::Result<std::fs::Metadata> {
+    tokio::fs::symlink_metadata(path).await
+}
+
+/// Metadata for `path` **without** following a final symlink.
+#[cfg(all(not(feature = "tokio"), not(feature = "minimal")))]
+pub(crate) async fn symlink_metadata<P: AsRef<Path>>(
+    path: P,
+) -> std::io::Result<std::fs::Metadata> {
+    std::fs::symlink_metadata(path)
 }
 
 #[cfg(feature = "tokio")]

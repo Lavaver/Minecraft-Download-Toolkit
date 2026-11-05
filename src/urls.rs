@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{PoisonError, RwLock};
 
 use crate::error::MdtError;
 use crate::mirror::Mirror;
@@ -13,41 +13,153 @@ mdt_macros::providers!();
 
 /// Runtime provider overrides, loaded lazily from `providers.runtime.toml` (or the path in
 /// `MDT_RUNTIME_PROVIDERS`). Consulted before the compile-time static table for `Mirror::Custom`.
-static RUNTIME_PROVIDERS: OnceLock<HashMap<String, toml::Table>> = OnceLock::new();
+///
+/// Deliberately **not** a `OnceLock`: a `OnceLock` caches a *failed* load forever, so a launcher
+/// that fixes its `providers.runtime.toml` would have to be restarted before mirrors worked again.
+/// Here [`reload_runtime_providers`] replaces the table — and clears the recorded error — at any
+/// time, while the lazy path still pays the parse cost only once.
+static RUNTIME_PROVIDERS: RwLock<Option<RuntimeProviders>> = RwLock::new(None);
 
-fn runtime_providers() -> &'static HashMap<String, toml::Table> {
-    RUNTIME_PROVIDERS.get_or_init(load_runtime_providers)
+/// The loaded runtime provider table, plus why the last load failed (if it did).
+struct RuntimeProviders {
+    providers: HashMap<String, toml::Table>,
+    /// Why the most recent load failed; `None` when the overrides loaded cleanly or are absent.
+    error: Option<String>,
 }
 
-/// Read and parse the runtime provider override file, if any.
-fn load_runtime_providers() -> HashMap<String, toml::Table> {
-    let path = std::env::var("MDT_RUNTIME_PROVIDERS")
+impl RuntimeProviders {
+    fn empty() -> Self {
+        Self {
+            providers: HashMap::new(),
+            error: None,
+        }
+    }
+}
+
+/// Where the runtime override file lives, if one is configured.
+fn runtime_providers_path() -> Option<PathBuf> {
+    std::env::var("MDT_RUNTIME_PROVIDERS")
         .ok()
         .map(PathBuf::from)
         .or_else(|| {
             let candidate = Path::new("providers.runtime.toml");
             candidate.exists().then(|| candidate.to_path_buf())
-        });
+        })
+}
 
-    let Some(path) = path else {
-        return HashMap::new();
+/// Run `f` against the loaded runtime providers, loading them on first use.
+fn with_runtime_providers<R>(f: impl FnOnce(&HashMap<String, toml::Table>) -> R) -> R {
+    with_runtime_state(|state| f(&state.providers))
+}
+
+/// Run `f` against the loaded runtime state, loading it on first use.
+fn with_runtime_state<R>(f: impl FnOnce(&RuntimeProviders) -> R) -> R {
+    // Fast path: already initialized.
+    {
+        let guard = RUNTIME_PROVIDERS
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(state) = guard.as_ref() {
+            return f(state);
+        }
+    }
+
+    // First use (or after a failed load): read the file outside the lock, then publish. A failed
+    // load is remembered together with its reason, so a broken file is not re-parsed on every URL.
+    let loaded = read_runtime_providers().0;
+    {
+        let mut guard = RUNTIME_PROVIDERS
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Another thread may have initialized it while we were reading the file.
+        guard.get_or_insert(loaded);
+    }
+    let guard = RUNTIME_PROVIDERS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    let state = guard
+        .as_ref()
+        .expect("runtime providers were just initialized");
+    f(state)
+}
+
+/// Reload the runtime provider overrides.
+///
+/// Call this after writing or editing `providers.runtime.toml` (or the file named by
+/// `MDT_RUNTIME_PROVIDERS`) so a long-lived process — a game launcher, a daemon — picks the new
+/// mirrors up without restarting. A failed reload clears the previously loaded overrides and is
+/// returned as an error, so the caller knows it is back on the compiled-in table.
+///
+/// # Errors
+///
+/// [`MdtError::InvalidProviderConfig`] if the file cannot be read or parsed. This does not poison
+/// later calls: fix the file and call this again.
+pub fn reload_runtime_providers() -> Result<(), MdtError> {
+    let (loaded, error) = read_runtime_providers();
+    {
+        let mut guard = RUNTIME_PROVIDERS
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = Some(loaded);
+    }
+    match error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Why the most recent runtime-provider load failed, if it did.
+///
+/// `None` when the overrides loaded cleanly or no file was configured. Together with
+/// [`reload_runtime_providers`], this is how a long-lived launcher notices a broken config: the URL
+/// rewriting layer has no reporter of its own, so the failure is exposed as data instead of being
+/// printed to stderr.
+#[must_use]
+pub fn runtime_providers_error() -> Option<String> {
+    with_runtime_state(|state| state.error.clone())
+}
+
+/// Read the runtime overrides, returning the state to cache and the error, if any.
+fn read_runtime_providers() -> (RuntimeProviders, Option<MdtError>) {
+    let Some(path) = runtime_providers_path() else {
+        return (RuntimeProviders::empty(), None);
+    };
+    match parse_runtime_providers(&path) {
+        Ok(providers) => (
+            RuntimeProviders {
+                providers,
+                error: None,
+            },
+            None,
+        ),
+        Err(e) => (
+            RuntimeProviders {
+                providers: HashMap::new(),
+                error: Some(e.to_string()),
+            },
+            Some(e),
+        ),
+    }
+}
+
+/// Read and parse one runtime provider override file.
+///
+/// Parsed as a **document** (`toml::from_str::<toml::Table>`), not via `str::parse::<toml::Value>`:
+/// `Value`'s `FromStr` parses a single TOML *value* (`toml-1.1.8/src/value.rs:397`), so every real
+/// `[section]` file failed with "unexpected content, expected nothing" and the override table was
+/// silently left empty — a bug this rewrite fixes along with the `OnceLock`.
+fn parse_runtime_providers(path: &Path) -> Result<HashMap<String, toml::Table>, MdtError> {
+    let invalid = |reason: String| MdtError::InvalidProviderConfig {
+        path: path.display().to_string(),
+        reason,
     };
 
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        eprintln!("[mdt] WARN: failed to read runtime providers at {}", path.display());
-        return HashMap::new();
-    };
-    let Ok(root) = text.parse::<toml::Value>() else {
-        eprintln!("[mdt] WARN: failed to parse runtime providers at {}", path.display());
-        return HashMap::new();
-    };
-    let Some(table) = root.as_table() else {
-        return HashMap::new();
-    };
-    table
+    let text = std::fs::read_to_string(path).map_err(|e| invalid(e.to_string()))?;
+    let table: toml::Table = toml::from_str(&text).map_err(|e| invalid(e.to_string()))?;
+    Ok(table
         .iter()
         .filter_map(|(name, section)| section.as_table().cloned().map(|t| (name.clone(), t)))
-        .collect()
+        .collect())
 }
 
 /// Extract ordered `[[name.{key}]]` `(from, to)` pairs from a runtime provider table.
@@ -67,6 +179,91 @@ fn runtime_rewrite_rules(table: &toml::Table, key: &str) -> Vec<(String, String)
             Some((from.to_string(), to.to_string()))
         })
         .collect()
+}
+
+/// Whether `s` begins with a character that already separates a URL's parts.
+fn starts_with_separator(s: &str) -> bool {
+    matches!(s.chars().next(), Some('/' | '\\' | '?' | '#' | ':'))
+}
+
+/// Whether `s` ends where a URL's next part would start (`/`, `?`, `#`, `:`) or already carries a
+/// separator (`=`, as in `?mirror=`).
+fn ends_with_separator(s: &str) -> bool {
+    matches!(s.chars().last(), Some('/' | '\\' | '?' | '#' | ':' | '='))
+}
+
+/// Rewrite `url` only when it starts with `from`, replacing exactly that prefix with `to`.
+///
+/// `String::replace` is unusable here: a rule like `from = "library"` corrupts every occurrence
+/// inside a path, and even a domain-only rule rewrites a host that merely *contains* it
+/// (`https://piston-meta.mojang.com.evil/x`) or a URL embedded in someone else's query string.
+///
+/// Two extra guards:
+///
+/// * the prefix must end on a URL boundary, so `…mojang.com` cannot swallow `…mojang.com.evil`;
+/// * the join keeps exactly one separator — no `//` when `to` already ends with `/`, and no
+///   `mavencom/x.jar` glue when `from` ended with a separator but `to` does not.
+fn rewrite_prefix(url: &str, from: &str, to: &str) -> Option<String> {
+    if from.is_empty() {
+        return None;
+    }
+    let suffix = url.strip_prefix(from)?;
+    if !suffix.is_empty() && !starts_with_separator(suffix) && !ends_with_separator(from) {
+        return None;
+    }
+
+    let base = to.trim_end_matches('/');
+    if suffix.is_empty() {
+        Some(base.to_string())
+    } else if starts_with_separator(suffix) {
+        Some(format!("{base}{suffix}"))
+    } else {
+        Some(format!("{base}/{suffix}"))
+    }
+}
+
+/// Apply the first matching prefix rule, or `None` when nothing matches.
+fn rewrite_url<'a, I>(url: &str, rules: I) -> Option<String>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    rules
+        .into_iter()
+        .find_map(|(from, to)| rewrite_prefix(url, from, to))
+}
+
+/// The host of a URL-ish string: `https://user@host:8443/x` → `host`, `maven.quiltmc.org` → as-is.
+fn url_host(value: &str) -> &str {
+    let rest = value.split_once("://").map_or(value, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        // IPv6 literal: keep `[…]` and drop any trailing `:port`.
+        return after_bracket
+            .split_once(']')
+            .map_or(authority, |(inner, _)| &authority[..inner.len() + 2]);
+    }
+    authority.split(':').next().unwrap_or(authority)
+}
+
+/// Whether `url`'s host is `excluded` or a subdomain of it.
+///
+/// `maven_exclude` entries name hosts (`maven.quiltmc.org`), so a `contains` check is both too
+/// broad (a *path* or query holding that text would exclude an unrelated URL) and too narrow (it
+/// would miss a scheme-prefixed entry). Comparing the parsed authority is exact, and a subdomain
+/// counts because the host is the same registry.
+fn host_is_excluded(url: &str, excluded: &str) -> bool {
+    let excluded_host = url_host(excluded.trim());
+    if excluded_host.is_empty() {
+        return false;
+    }
+    let host = url_host(url);
+    host.eq_ignore_ascii_case(excluded_host)
+        || host
+            .to_ascii_lowercase()
+            .ends_with(&format!(".{}", excluded_host.to_ascii_lowercase()))
 }
 
 /// Extract a `name.{key} = [...]` string list from a runtime provider table.
@@ -117,7 +314,7 @@ impl ManifestUrls {
 
         // A custom mirror may be overridden at runtime before falling back to the compiled table.
         if let Some(table) = Self::runtime_table(mirror) {
-            return Self::from_runtime(name, table);
+            return Self::from_runtime(name, &table);
         }
 
         let p = provider_urls(name).ok_or_else(|| MdtError::UnknownProvider(name.to_string()))?;
@@ -141,11 +338,15 @@ impl ManifestUrls {
     }
 
     /// The runtime override table for a custom mirror, if one was loaded.
-    fn runtime_table(mirror: &Mirror) -> Option<&'static toml::Table> {
-        match mirror {
-            Mirror::Custom(name) => runtime_providers().get(name.as_str()),
-            _ => None,
-        }
+    ///
+    /// Cloned rather than borrowed: the table lives behind an `RwLock` that
+    /// [`reload_runtime_providers`] may replace at any moment, so a borrow cannot outlive the
+    /// lookup. `try_new` runs once per install, not once per URL, so the copy is cheap.
+    fn runtime_table(mirror: &Mirror) -> Option<toml::Table> {
+        let Mirror::Custom(name) = mirror else {
+            return None;
+        };
+        with_runtime_providers(|providers| providers.get(name.as_str()).cloned())
     }
 
     /// Build an endpoint table from a runtime provider section.
@@ -193,7 +394,10 @@ impl ManifestUrls {
     /// (game version first, then loader version).
     #[must_use]
     pub fn fabric_profile(&self, loader: &str, game: &str) -> String {
-        format!("{}/v2/versions/loader/{}/{}/profile/json", self.fabric_meta, game, loader)
+        format!(
+            "{}/v2/versions/loader/{}/{}/profile/json",
+            self.fabric_meta, game, loader
+        )
     }
 
     /// The Quilt official-installer `profile` endpoint.
@@ -201,7 +405,10 @@ impl ManifestUrls {
     /// Path format is `/v3/versions/loader/{game}/{loader}/profile/json`.
     #[must_use]
     pub fn quilt_profile(&self, loader: &str, game: &str) -> String {
-        format!("{}/v3/versions/loader/{}/{}/profile/json", self.quilt_meta, game, loader)
+        format!(
+            "{}/v3/versions/loader/{}/{}/profile/json",
+            self.quilt_meta, game, loader
+        )
     }
 
     /// Compute the Quilt profile endpoint with mirror fallback.
@@ -220,58 +427,393 @@ impl ManifestUrls {
     /// Rewrite a Mojang download URL through the active mirror.
     ///
     /// The rewrite rules come from the provider's `[[…]].mirror` tables in `providers.compile.toml`,
-    /// applied in declaration order. A provider with no rules (e.g. `mojang`) leaves URLs
-    /// unchanged.
+    /// applied in declaration order. A rule fires only when the URL **starts with** its `from`
+    /// prefix (on a URL boundary); a provider with no matching rule — e.g. `mojang` — leaves the URL
+    /// unchanged. Nothing is ever substring-replaced.
     #[must_use]
     pub fn apply_mirror(&self, original_url: &str, mirror: &Mirror) -> String {
-        if let Some(table) = Self::runtime_table(mirror) {
-            let mut out = original_url.to_string();
-            for (from, to) in runtime_rewrite_rules(table, "mirror") {
-                out = out.replace(&from, &to);
+        if let Mirror::Custom(name) = mirror {
+            // A runtime override wins wholesale for a custom mirror: when the table exists, its
+            // rules are the only rules applied (a missing rule means "leave the URL alone").
+            let runtime = with_runtime_providers(|providers| {
+                let table = providers.get(name.as_str())?;
+                let rules = runtime_rewrite_rules(table, "mirror");
+                Some(
+                    rewrite_url(
+                        original_url,
+                        rules.iter().map(|(from, to)| (from.as_str(), to.as_str())),
+                    )
+                    .unwrap_or_else(|| original_url.to_string()),
+                )
+            });
+            if let Some(out) = runtime {
+                return out;
             }
-            return out;
         }
-        let Some(rules) = provider_rewrites(mirror.provider_name()) else {
-            return original_url.to_string();
-        };
-        let mut out = original_url.to_string();
-        for (from, to) in rules.mirror {
-            out = out.replace(from, to);
+        match provider_rewrites(mirror.provider_name()) {
+            Some(rules) => rewrite_url(original_url, rules.mirror.iter().copied())
+                .unwrap_or_else(|| original_url.to_string()),
+            None => original_url.to_string(),
         }
-        out
     }
 
     /// Rewrite a Maven repository base URL through the active mirror.
     ///
     /// The rewrite rules come from the provider's `[[…]].maven` tables (applied in declaration
-    /// order) and its `maven_exclude` list in `providers.compile.toml`. A provider with no rules leaves
-    /// URLs unchanged.
+    /// order) and its `maven_exclude` host list in `providers.compile.toml`. A rule fires only on a
+    /// host/URL-boundary prefix match; `maven_exclude` is compared against the URL's **host**, not
+    /// its text.
     #[must_use]
     pub fn apply_maven_mirror(&self, url: &str, mirror: &Mirror) -> String {
-        if let Some(table) = Self::runtime_table(mirror) {
-            for excluded in runtime_string_list(table, "maven_exclude") {
-                if url.contains(&excluded) {
-                    return url.to_string();
+        if let Mirror::Custom(name) = mirror {
+            let runtime = with_runtime_providers(|providers| {
+                let table = providers.get(name.as_str())?;
+                if runtime_string_list(table, "maven_exclude")
+                    .iter()
+                    .any(|host| host_is_excluded(url, host))
+                {
+                    return Some(url.to_string());
                 }
+                let rules = runtime_rewrite_rules(table, "maven");
+                Some(
+                    rewrite_url(
+                        url,
+                        rules.iter().map(|(from, to)| (from.as_str(), to.as_str())),
+                    )
+                    .unwrap_or_else(|| url.to_string()),
+                )
+            });
+            if let Some(out) = runtime {
+                return out;
             }
-            let mut out = url.to_string();
-            for (from, to) in runtime_rewrite_rules(table, "maven") {
-                out = out.replace(&from, &to);
-            }
-            return out;
         }
         let Some(rules) = provider_rewrites(mirror.provider_name()) else {
             return url.to_string();
         };
-        for excluded in rules.maven_exclude {
-            if url.contains(excluded) {
-                return url.to_string();
+        if rules
+            .maven_exclude
+            .iter()
+            .any(|host| host_is_excluded(url, host))
+        {
+            return url.to_string();
+        }
+        rewrite_url(url, rules.maven.iter().copied()).unwrap_or_else(|| url.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Write `contents` to a fresh temp file and return (dir, path).
+    fn providers_file(contents: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.runtime.toml");
+        std::fs::write(&path, contents).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn parses_provider_sections_into_tables() {
+        let (_dir, path) = providers_file(
+            r#"
+[my_mirror]
+minecraft = "https://mirror.example/manifest"
+
+[[my_mirror.mirror]]
+from = "https://piston-meta.mojang.com"
+to = "https://mirror.example/meta"
+
+[[my_mirror.maven]]
+from = "https://libraries.minecraft.net/"
+to = "https://mirror.example/maven/"
+"#,
+        );
+
+        let providers = parse_runtime_providers(&path).unwrap();
+        let table = providers.get("my_mirror").expect("my_mirror section");
+        assert_eq!(
+            table.get("minecraft").and_then(toml::Value::as_str),
+            Some("https://mirror.example/manifest")
+        );
+        assert_eq!(
+            runtime_rewrite_rules(table, "maven"),
+            vec![(
+                "https://libraries.minecraft.net/".to_string(),
+                "https://mirror.example/maven/".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn rejects_a_malformed_provider_file() {
+        // Negative test: the error must be typed and name the file, not a silent empty table.
+        let (_dir, path) = providers_file("this is not = valid toml [");
+
+        let err = parse_runtime_providers(&path).expect_err("must be rejected");
+        match err {
+            MdtError::InvalidProviderConfig {
+                path: reported,
+                reason,
+            } => {
+                assert!(reported.ends_with("providers.runtime.toml"), "{reported}");
+                assert!(!reason.is_empty());
             }
+            other => panic!("unexpected variant: {other:?}"),
         }
-        let mut out = url.to_string();
-        for (from, to) in rules.maven {
-            out = out.replace(from, to);
+    }
+
+    #[test]
+    fn rejects_a_non_table_document() {
+        let (_dir, path) = providers_file("just_a_string");
+        assert!(matches!(
+            parse_runtime_providers(&path),
+            Err(MdtError::InvalidProviderConfig { .. })
+        ));
+    }
+
+    #[test]
+    fn runtime_providers_can_be_reloaded_after_a_fix() {
+        // This is the regression test for the `OnceLock` trap: a broken file used to be cached
+        // forever, so the mirror table stayed empty until the process restarted.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.runtime.toml");
+        std::fs::write(&path, "broken = [").unwrap();
+
+        // The env var is process-global; this test touches the provider named below only, so
+        // parallel tests (which use built-in mirrors) are unaffected.
+        std::env::set_var("MDT_RUNTIME_PROVIDERS", &path);
+
+        let err = reload_runtime_providers().expect_err("a broken file must be reported");
+        assert!(
+            matches!(err, MdtError::InvalidProviderConfig { .. }),
+            "{err:?}"
+        );
+        assert!(runtime_providers_error().is_some());
+        // The overrides are empty, so a custom mirror falls back to the compiled table and is
+        // reported as unknown — exactly as if no runtime file existed.
+        assert!(matches!(
+            ManifestUrls::try_new(&Mirror::Custom("reload_test_mirror".to_string())),
+            Err(MdtError::UnknownProvider(_))
+        ));
+
+        // Fix the file: the very next reload must pick it up, without a restart.
+        std::fs::write(
+            &path,
+            r#"
+[reload_test_mirror]
+minecraft = "https://mirror.example/manifest"
+forge = "https://mirror.example/forge"
+fabric = "https://mirror.example/fabric"
+quilt = "https://mirror.example/quilt"
+neoforge = "https://mirror.example/neoforge"
+liteloader = "https://mirror.example/liteloader"
+forge_maven = "https://mirror.example/forge-maven"
+fabric_maven = "https://mirror.example/fabric-maven"
+quilt_maven = "https://mirror.example/quilt-maven"
+neoforge_maven = "https://mirror.example/neoforge-maven"
+liteloader_base = "https://mirror.example/liteloader-base"
+fabric_meta = "https://mirror.example/fabric-meta"
+quilt_meta = "https://mirror.example/quilt-meta"
+"#,
+        )
+        .unwrap();
+
+        reload_runtime_providers().expect("the fixed file must load");
+        assert!(
+            runtime_providers_error().is_none(),
+            "the error must be cleared"
+        );
+
+        let urls =
+            ManifestUrls::try_new(&Mirror::Custom("reload_test_mirror".to_string())).unwrap();
+        assert_eq!(urls.minecraft, "https://mirror.example/manifest");
+        assert_eq!(urls.forge_maven, "https://mirror.example/forge-maven");
+
+        std::env::remove_var("MDT_RUNTIME_PROVIDERS");
+        // Leave the process on the empty table rather than this test's mirror.
+        reload_runtime_providers().ok();
+        assert!(runtime_providers_error().is_none());
+    }
+
+    // ===== prefix rewriting (no substring replacement) =====
+
+    #[test]
+    fn rewrite_prefix_replaces_only_the_matching_origin() {
+        assert_eq!(
+            rewrite_prefix(
+                "https://a.example/x.jar",
+                "https://a.example",
+                "https://b.example"
+            ),
+            Some("https://b.example/x.jar".to_string())
+        );
+        // Exact match (no path) drops a trailing slash on `to` instead of producing `//`.
+        assert_eq!(
+            rewrite_prefix(
+                "https://a.example",
+                "https://a.example",
+                "https://b.example/"
+            ),
+            Some("https://b.example".to_string())
+        );
+        // A rule whose `from` already ends with `/` must not glue the path onto `to`.
+        assert_eq!(
+            rewrite_prefix(
+                "https://a.example/com/x.jar",
+                "https://a.example/",
+                "https://b.example/maven"
+            ),
+            Some("https://b.example/maven/com/x.jar".to_string())
+        );
+        // `to` with a trailing slash + suffix starting with `/` → exactly one slash.
+        assert_eq!(
+            rewrite_prefix(
+                "https://a.example/x",
+                "https://a.example",
+                "https://b.example/maven/"
+            ),
+            Some("https://b.example/maven/x".to_string())
+        );
+        // A port survives the rewrite.
+        assert_eq!(
+            rewrite_prefix(
+                "https://a.example:8443/x",
+                "https://a.example",
+                "https://b.example"
+            ),
+            Some("https://b.example:8443/x".to_string())
+        );
+    }
+
+    #[test]
+    fn rewrite_prefix_requires_a_url_boundary() {
+        // Negative test: the rule must not swallow a look-alike host, a longer path-less prefix,
+        // or an empty rule.
+        assert_eq!(
+            rewrite_prefix(
+                "https://a.example.evil.test/x",
+                "https://a.example",
+                "https://b.example"
+            ),
+            None
+        );
+        assert_eq!(
+            rewrite_prefix(
+                "https://a.examples/x",
+                "https://a.example",
+                "https://b.example"
+            ),
+            None
+        );
+        assert_eq!(
+            rewrite_prefix("https://a.example/x", "", "https://b.example"),
+            None
+        );
+    }
+
+    #[test]
+    fn apply_mirror_never_rewrites_a_substring() {
+        let urls = ManifestUrls::new(&Mirror::BMCLAPI);
+
+        // A Mojang URL embedded in someone else's query string is not our URL.
+        let embedded =
+            "https://example.com/download?u=https://piston-meta.mojang.com/v1/packages/x";
+        assert_eq!(urls.apply_mirror(embedded, &Mirror::BMCLAPI), embedded);
+
+        // A look-alike host is not the Mojang host.
+        let spoofed = "https://piston-meta.mojang.com.evil.test/v1/packages/x";
+        assert_eq!(urls.apply_mirror(spoofed, &Mirror::BMCLAPI), spoofed);
+
+        // An unrelated URL stays untouched.
+        let other = "https://example.com/library/com/x.jar";
+        assert_eq!(urls.apply_mirror(other, &Mirror::BMCLAPI), other);
+    }
+
+    #[test]
+    fn apply_mirror_rewrites_real_bmclapi_hosts() {
+        let urls = ManifestUrls::new(&Mirror::BMCLAPI);
+
+        for (from, expected) in [
+            (
+                "https://piston-meta.mojang.com/mc/game/version_manifest.json",
+                "https://bmclapi2.bangbang93.com/mc/game/version_manifest.json",
+            ),
+            (
+                "https://resources.download.minecraft.net/ab/abcdef0123",
+                "https://bmclapi2.bangbang93.com/assets/ab/abcdef0123",
+            ),
+            (
+                "https://libraries.minecraft.net/com/example/lib/1.0/lib-1.0.jar",
+                "https://bmclapi2.bangbang93.com/maven/com/example/lib/1.0/lib-1.0.jar",
+            ),
+        ] {
+            assert_eq!(urls.apply_mirror(from, &Mirror::BMCLAPI), expected);
         }
-        out
+
+        // Mojang declares no rules: identity.
+        let mojang = ManifestUrls::new(&Mirror::Mojang);
+        let url = "https://piston-meta.mojang.com/mc/game/version_manifest.json";
+        assert_eq!(mojang.apply_mirror(url, &Mirror::Mojang), url);
+    }
+
+    #[test]
+    fn apply_maven_mirror_requires_a_host_boundary() {
+        let urls = ManifestUrls::new(&Mirror::BMCLAPI);
+
+        assert_eq!(
+            urls.apply_maven_mirror(
+                "https://maven.fabricmc.net/net/fabricmc/x.jar",
+                &Mirror::BMCLAPI
+            ),
+            "https://bmclapi2.bangbang93.com/maven/net/fabricmc/x.jar"
+        );
+        // Negative test: a look-alike host must not be mirrored.
+        let spoofed = "https://maven.fabricmc.net.evil.test/net/fabricmc/x.jar";
+        assert_eq!(urls.apply_maven_mirror(spoofed, &Mirror::BMCLAPI), spoofed);
+    }
+
+    #[test]
+    fn host_is_excluded_compares_the_authority() {
+        // Exact host, subdomain, explicit port, and an entry written as a full URL.
+        assert!(host_is_excluded(
+            "https://maven.quiltmc.org/repository/release/x.jar",
+            "maven.quiltmc.org"
+        ));
+        assert!(host_is_excluded(
+            "https://sub.maven.quiltmc.org/x.jar",
+            "maven.quiltmc.org"
+        ));
+        assert!(host_is_excluded(
+            "https://maven.quiltmc.org:8443/x.jar",
+            "maven.quiltmc.org"
+        ));
+        assert!(host_is_excluded(
+            "https://maven.quiltmc.org/repository/release/x.jar",
+            "https://maven.quiltmc.org/"
+        ));
+
+        // Negative tests: text in a path/query, an unrelated host, and a prefix that is not a
+        // subdomain boundary.
+        assert!(!host_is_excluded(
+            "https://mirror.example/x?q=maven.quiltmc.org",
+            "maven.quiltmc.org"
+        ));
+        assert!(!host_is_excluded(
+            "https://evil.example/x",
+            "maven.quiltmc.org"
+        ));
+        assert!(!host_is_excluded(
+            "https://notmaven.quiltmc.org/x",
+            "maven.quiltmc.org"
+        ));
+        assert!(!host_is_excluded("https://a.example/x", ""));
+    }
+
+    #[test]
+    fn apply_maven_mirror_leaves_excluded_hosts_alone() {
+        let urls = ManifestUrls::new(&Mirror::BMCLAPI);
+        let quilt = "https://maven.quiltmc.org/repository/release/org/quiltmc/x.jar";
+        assert_eq!(urls.apply_maven_mirror(quilt, &Mirror::BMCLAPI), quilt);
     }
 }

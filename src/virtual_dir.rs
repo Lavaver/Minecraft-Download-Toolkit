@@ -14,7 +14,7 @@
 //! Windows can transiently hold a file open (most often Windows Defender mid-scan), surfacing as a
 //! sharing violation (raw OS error 32) or access denied (error 5). [`mount_all`] treats those as a
 //! "Cargo-style" blocking wait: failed mounts are deferred to a polling queue and retried every
-//! [`POLL_INTERVAL`] for up to [`MAX_WAIT`]. A locked target is *never* deleted or truncated to get
+//! `POLL_INTERVAL` for up to `MAX_WAIT`. A locked target is *never* deleted or truncated to get
 //! around the lock — it is simply left alone and retried later.
 
 use std::path::{Path, PathBuf};
@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use futures::stream::{self, StreamExt};
 
+use crate::customize::{debug_line, NoopReporter, ProgressReporter};
 use crate::error::{is_disk_full, MdtError};
 
 /// Default concurrency for batch mounting. Bounded so we never exhaust file descriptors.
@@ -68,9 +69,21 @@ impl VirtualDir {
     /// Materialize `target` from `source` using hardlink → symlink → copy.
     ///
     /// Unlike [`mount_all`], this performs a single attempt with no deferred retry: a transient
-    /// file lock surfaces as [`MdtError::VirtualDirMountFailed`] immediately.
+    /// file lock surfaces as [`MdtError::VirtualDirMountFailed`] immediately. Debug output is
+    /// discarded; use [`VirtualDir::mount_with_reporter`] to receive it.
     pub async fn mount(&self) -> Result<(), MdtError> {
-        match mount_file(&self.source, &self.target).await {
+        self.mount_with_reporter(&NoopReporter).await
+    }
+
+    /// Materialize `target` from `source`, reporting diagnostics through `reporter`.
+    ///
+    /// Same semantics as [`VirtualDir::mount`]; the reporter only receives `debug` events (which
+    /// mount strategy was chosen, why a copy was needed).
+    pub async fn mount_with_reporter(
+        &self,
+        reporter: &dyn ProgressReporter,
+    ) -> Result<(), MdtError> {
+        match mount_file(&self.source, &self.target, reporter).await {
             MountAttempt::Mounted => Ok(()),
             MountAttempt::Locked => Err(MdtError::VirtualDirMountFailed(format!(
                 "file is locked by another process: {}",
@@ -94,9 +107,23 @@ enum MountAttempt {
 /// Mount a batch of files concurrently (bounded by `concurrency`).
 ///
 /// Files that hit a transient Windows file lock are deferred to a polling queue: we log a
-/// Cargo-style `Blocking waiting for file lock on: ...` line, sleep [`POLL_INTERVAL`], and retry,
-/// for up to [`MAX_WAIT`]. Non-lock failures abort immediately.
+/// Cargo-style `Blocking waiting for file lock on: ...` line, sleep `POLL_INTERVAL`, and retry,
+/// for up to `MAX_WAIT`. Non-lock failures abort immediately.
+///
+/// Debug output is discarded; use [`mount_all_with_reporter`] to receive it.
 pub async fn mount_all(mounts: Vec<VirtualDir>, concurrency: usize) -> Result<(), MdtError> {
+    mount_all_with_reporter(mounts, concurrency, &NoopReporter).await
+}
+
+/// Mount a batch of files concurrently, reporting diagnostics through `reporter`.
+///
+/// Same semantics as [`mount_all`]; the reporter receives the blocking-wait notices and the
+/// per-file mount strategy as `debug` events.
+pub async fn mount_all_with_reporter(
+    mounts: Vec<VirtualDir>,
+    concurrency: usize,
+    reporter: &dyn ProgressReporter,
+) -> Result<(), MdtError> {
     let concurrency = concurrency.max(1);
     let mut pending = mounts;
     let mut elapsed = Duration::ZERO;
@@ -105,7 +132,7 @@ pub async fn mount_all(mounts: Vec<VirtualDir>, concurrency: usize) -> Result<()
         // 1. Attempt every pending mount concurrently; keep the mount alongside its outcome so a
         //    failed one can be re-queued.
         let outcomes = stream::iter(pending.drain(..).map(|mount| async move {
-            let outcome = mount_file(mount.source(), mount.target()).await;
+            let outcome = mount_file(mount.source(), mount.target(), reporter).await;
             (mount, outcome)
         }))
         .buffer_unordered(concurrency)
@@ -137,12 +164,15 @@ pub async fn mount_all(mounts: Vec<VirtualDir>, concurrency: usize) -> Result<()
         }
 
         // 5. Cargo-style blocking message, then wait and retry only the files still locked.
-        eprintln!(
-            "[mdt] Blocking waiting for file lock on: {} ({} file{}, retrying in {}s...)",
-            blocked_names(&locked),
-            locked.len(),
-            if locked.len() == 1 { "" } else { "s" },
-            POLL_INTERVAL.as_secs(),
+        debug_line(
+            reporter,
+            &format!(
+                "Blocking waiting for file lock on: {} ({} file{}, retrying in {}s...)",
+                blocked_names(&locked),
+                locked.len(),
+                if locked.len() == 1 { "" } else { "s" },
+                POLL_INTERVAL.as_secs(),
+            ),
         );
 
         crate::io::sleep(POLL_INTERVAL).await;
@@ -158,7 +188,7 @@ pub async fn mount_all(mounts: Vec<VirtualDir>, concurrency: usize) -> Result<()
 /// Returns [`MountAttempt::Locked`] rather than a hard error when a transient Windows file lock
 /// blocks progress, so [`mount_all`] can defer it to a polling queue. A locked target is left
 /// untouched and reported for a later attempt — we never delete into a lock.
-async fn mount_file(source: &Path, target: &Path) -> MountAttempt {
+async fn mount_file(source: &Path, target: &Path, reporter: &dyn ProgressReporter) -> MountAttempt {
     // The target's parent directory must exist before we link into it.
     if let Some(parent) = target.parent() {
         if let Err(e) = crate::io::create_dir_all(parent).await {
@@ -206,12 +236,73 @@ async fn mount_file(source: &Path, target: &Path) -> MountAttempt {
     }
 
     // 3. Physical copy — cross-drive Windows, FAT32, or no symlink rights.
-    eprintln!(
-        "[mdt] WARN: Hardlink/Symlink failed. Falling back to physical copy for {}.",
-        target.display()
+    debug_line(
+        reporter,
+        &format!(
+            "WARN: Hardlink/Symlink failed. Falling back to physical copy for {}.",
+            target.display()
+        ),
     );
-    match crate::io::copy(source, target).await {
+    copy_into_target(source, target).await
+}
+
+/// Physically copy `source` onto `target` without ever following a link planted at `target`.
+///
+/// A failed hardlink/symlink is not a reason to trust the filesystem: between the removal above and
+/// this copy another process can create `target` as a symlink to a file it wants us to overwrite
+/// (`/etc/passwd`, `C:\Windows\System32\config\SAM`, a launcher's account store). So:
+///
+/// 1. Stat the link itself (`symlink_metadata`, never `metadata`) and refuse outright on a symlink —
+///    following it *is* the escape, and silently deleting it would still have touched whatever the
+///    attacker pointed at.
+/// 2. Remove a regular file that reappeared, so the exclusive create below can succeed.
+/// 3. Create with `create_new`, which fails atomically if anything — including a symlink — exists at
+///    the path. Neither `fs::copy` nor `File::create` gives that guarantee: both truncate whatever
+///    the destination resolves to.
+async fn copy_into_target(source: &Path, target: &Path) -> MountAttempt {
+    match crate::io::symlink_metadata(target).await {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return MountAttempt::Failed(MdtError::VirtualDirMountFailed(format!(
+                "Security: Symlink escape blocked: {}",
+                target.display()
+            )));
+        }
+        Ok(meta) if meta.is_dir() => {
+            return MountAttempt::Failed(MdtError::VirtualDirMountFailed(format!(
+                "cannot mount over a directory: {}",
+                target.display()
+            )));
+        }
+        Ok(_) => match crate::io::remove_file(target).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if is_lock_error(&e) => return MountAttempt::Locked,
+            Err(e) => {
+                return MountAttempt::Failed(MdtError::VirtualDirMountFailed(format!(
+                    "cannot replace existing target {}: {e}",
+                    target.display()
+                )));
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if is_lock_error(&e) => return MountAttempt::Locked,
+        Err(e) => {
+            return MountAttempt::Failed(MdtError::VirtualDirMountFailed(format!(
+                "cannot inspect target {}: {e}",
+                target.display()
+            )));
+        }
+    }
+
+    match crate::io::copy_create_new(source, target).await {
         Ok(_) => MountAttempt::Mounted,
+        // The path was created between the check and the copy: refuse rather than write through it.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            MountAttempt::Failed(MdtError::VirtualDirMountFailed(format!(
+                "Security: refusing to write through an existing path: {}",
+                target.display()
+            )))
+        }
         Err(e) if is_lock_error(&e) => MountAttempt::Locked,
         Err(e) if is_disk_full(&e) => MountAttempt::Failed(MdtError::DiskFull(format!(
             "disk space exhausted mounting {}",
@@ -288,7 +379,7 @@ mod tests {
     }
 
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
     async fn mount_creates_target_and_is_idempotent() {
         let dir = temp_dir();
         std::fs::create_dir_all(&dir).unwrap();
@@ -308,7 +399,7 @@ mod tests {
     }
 
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
     async fn mount_replaces_stale_target() {
         let dir = temp_dir();
         std::fs::create_dir_all(&dir).unwrap();
@@ -326,7 +417,7 @@ mod tests {
     }
 
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
     async fn mount_all_mounts_a_batch() {
         let dir = temp_dir();
         std::fs::create_dir_all(&dir).unwrap();
@@ -342,7 +433,10 @@ mod tests {
         mount_all(mounts, 2).await.unwrap();
 
         for i in 0..5 {
-            assert_eq!(std::fs::read(dir.join(format!("dst-{i}.bin"))).unwrap(), format!("{i}").into_bytes());
+            assert_eq!(
+                std::fs::read(dir.join(format!("dst-{i}.bin"))).unwrap(),
+                format!("{i}").into_bytes()
+            );
         }
 
         std::fs::remove_dir_all(&dir).ok();
@@ -368,13 +462,127 @@ mod tests {
         }
     }
 
+    // ===== copy fallback hardening =====
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn copy_into_target_writes_a_fresh_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.bin");
+        let dst = dir.path().join("dst.bin");
+        std::fs::write(&src, b"payload").unwrap();
+
+        match copy_into_target(&src, &dst).await {
+            MountAttempt::Mounted => {}
+            MountAttempt::Locked => panic!("unexpected lock"),
+            MountAttempt::Failed(e) => panic!("unexpected failure: {e}"),
+        }
+        assert_eq!(std::fs::read(&dst).unwrap(), b"payload");
+        assert!(!std::fs::symlink_metadata(&dst)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn copy_into_target_replaces_a_stale_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.bin");
+        let dst = dir.path().join("dst.bin");
+        std::fs::write(&src, b"good").unwrap();
+        std::fs::write(&dst, b"stale").unwrap();
+
+        assert!(matches!(
+            copy_into_target(&src, &dst).await,
+            MountAttempt::Mounted
+        ));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"good");
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn copy_into_target_refuses_a_planted_symlink() {
+        // Negative test: `dst` is a symlink to a file outside the mount. A naive copy would follow
+        // it and overwrite the victim.
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.bin");
+        let victim = dir.path().join("victim.txt");
+        let dst = dir.path().join("dst.bin");
+        std::fs::write(&src, b"attacker payload").unwrap();
+        std::fs::write(&victim, b"secret").unwrap();
+
+        if !crate::test_support::try_symlink_file(&victim, &dst) {
+            // Windows without Developer Mode / admin rights cannot create symlinks; skip.
+            return;
+        }
+
+        match copy_into_target(&src, &dst).await {
+            MountAttempt::Failed(MdtError::VirtualDirMountFailed(msg)) => {
+                assert!(
+                    msg.contains("Symlink escape blocked"),
+                    "unexpected message: {msg}"
+                );
+            }
+            MountAttempt::Mounted => panic!("copy followed the symlink"),
+            MountAttempt::Locked => panic!("unexpected lock"),
+            MountAttempt::Failed(e) => panic!("unexpected error: {e}"),
+        }
+
+        // The victim was neither overwritten nor unlinked, and the link is still there.
+        assert_eq!(std::fs::read(&victim).unwrap(), b"secret");
+        assert!(std::fs::symlink_metadata(&dst)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn copy_into_target_refuses_a_dangling_symlink() {
+        // A symlink whose target does not exist yet is still a symlink: creating a file through it
+        // would let the attacker pick the destination afterwards.
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.bin");
+        let missing = dir.path().join("does-not-exist");
+        let dst = dir.path().join("dst.bin");
+        std::fs::write(&src, b"payload").unwrap();
+
+        if !crate::test_support::try_symlink_file(&missing, &dst) {
+            return;
+        }
+
+        assert!(matches!(
+            copy_into_target(&src, &dst).await,
+            MountAttempt::Failed(MdtError::VirtualDirMountFailed(_))
+        ));
+        assert!(!missing.exists(), "the dangling target must not be created");
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn copy_create_new_never_overwrites_an_existing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.bin");
+        let dst = dir.path().join("dst.bin");
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&dst, b"existing").unwrap();
+
+        let err = crate::io::copy_create_new(&src, &dst).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"existing");
+    }
+
     #[test]
     fn blocked_names_truncates_to_three() {
         let mk = |n: &str| VirtualDir::new("src", std::path::Path::new("dst").join(n));
         let one = vec![mk("a.jar")];
         assert_eq!(
             blocked_names(&one),
-            std::path::Path::new("dst").join("a.jar").display().to_string()
+            std::path::Path::new("dst")
+                .join("a.jar")
+                .display()
+                .to_string()
         );
 
         let many = vec![mk("a.jar"), mk("b.jar"), mk("c.jar"), mk("d.jar")];

@@ -42,7 +42,7 @@ use sha1::{Digest, Sha1};
 use sha2::Sha256;
 
 #[cfg(not(feature = "minimal"))]
-use crate::customize::{Downloader, ProgressReporter};
+use crate::customize::{debug_line, Downloader, NoopReporter, ProgressReporter};
 use crate::error::MdtError;
 #[cfg(not(feature = "minimal"))]
 use crate::mirror::Mirror;
@@ -54,8 +54,8 @@ use crate::urls::ManifestUrls;
 use crate::virtual_dir::VirtualDir;
 
 pub use mcr::{
-    build_manifest, find_removed_files, scan_manifest, verify_manifest, write_markers, ManifestFile,
-    ScanResult,
+    build_manifest, find_removed_files, scan_manifest, verify_manifest, write_markers,
+    ManifestFile, ScanResult,
 };
 pub use uninstall::uninstall_modloader;
 #[cfg(not(feature = "minimal"))]
@@ -125,11 +125,15 @@ pub async fn install_modloader(
     downloader: &dyn Downloader,
     req: InstallRequest,
 ) -> Result<InstalledVersion, MdtError> {
-    eprintln!(
-        "[mdt] install_modloader: dispatching {} mc={} loader={}",
-        req.loader.display_name(),
-        req.mc_version,
-        req.loader_version
+    let reporter = req.reporter.clone();
+    debug_line(
+        reporter.as_ref(),
+        &format!(
+            "install_modloader: dispatching {} mc={} loader={}",
+            req.loader.display_name(),
+            req.mc_version,
+            req.loader_version
+        ),
     );
     let result = match req.loader {
         ModLoader::Forge => forge::install(downloader, req).await,
@@ -138,7 +142,7 @@ pub async fn install_modloader(
         ModLoader::Quilt => quilt::install(downloader, req).await,
         ModLoader::Liteloader => liteloader::install(downloader, req).await,
     };
-    eprintln!("[mdt] install_modloader: dispatch finished");
+    debug_line(reporter.as_ref(), "install_modloader: dispatch finished");
     result
 }
 
@@ -205,9 +209,10 @@ pub fn library_path_from_name(name: &str) -> Result<String, MdtError> {
 pub async fn detect_java() -> Result<PathBuf, MdtError> {
     // Fast path: JAVA_HOME.
     if let Some(home) = std::env::var_os("JAVA_HOME") {
-        let p = PathBuf::from(home)
-            .join("bin")
-            .join(if cfg!(windows) { "java.exe" } else { "java" });
+        let p =
+            PathBuf::from(home)
+                .join("bin")
+                .join(if cfg!(windows) { "java.exe" } else { "java" });
         if p.is_file() {
             return Ok(p);
         }
@@ -217,7 +222,10 @@ pub async fn detect_java() -> Result<PathBuf, MdtError> {
     let exe = if cfg!(windows) { "java.exe" } else { "java" };
     let exe_name = exe.to_string();
     let found = crate::io::spawn_blocking(move || {
-        std::process::Command::new(&exe_name).arg("-version").output().is_ok()
+        std::process::Command::new(&exe_name)
+            .arg("-version")
+            .output()
+            .is_ok()
     })
     .await?;
 
@@ -230,12 +238,28 @@ pub async fn detect_java() -> Result<PathBuf, MdtError> {
 
 #[cfg(not(feature = "minimal"))]
 /// Stream a URL to a file without checksum verification (for loader installer JARs).
+///
+/// Debug output is discarded; use `download_to_file_reported` to receive it.
 pub async fn download_to_file(
     downloader: &dyn Downloader,
     url: &str,
     dest: &Path,
 ) -> Result<(), MdtError> {
-    eprintln!("[mdt] download_to_file: {url} -> {}", dest.display());
+    download_to_file_reported(downloader, url, dest, &NoopReporter).await
+}
+
+#[cfg(not(feature = "minimal"))]
+/// Stream a URL to a file, reporting the transfer through `reporter`.
+pub(crate) async fn download_to_file_reported(
+    downloader: &dyn Downloader,
+    url: &str,
+    dest: &Path,
+    reporter: &dyn ProgressReporter,
+) -> Result<(), MdtError> {
+    debug_line(
+        reporter,
+        &format!("download_to_file: {url} -> {}", dest.display()),
+    );
     downloader.download(url, dest).await
 }
 
@@ -262,39 +286,78 @@ pub async fn download_maven_fallback(
     mirror: &Mirror,
     urls: &ManifestUrls,
 ) -> Result<(), MdtError> {
+    download_maven_fallback_reported(downloader, upstream_url, dest, mirror, urls, &NoopReporter)
+        .await
+}
+
+#[cfg(not(feature = "minimal"))]
+/// [`download_maven_fallback`], reporting each attempt through `reporter`.
+pub(crate) async fn download_maven_fallback_reported(
+    downloader: &dyn Downloader,
+    upstream_url: &str,
+    dest: &Path,
+    mirror: &Mirror,
+    urls: &ManifestUrls,
+    reporter: &dyn ProgressReporter,
+) -> Result<(), MdtError> {
     let mirrored = urls.apply_maven_mirror(upstream_url, mirror);
     let candidates = dedup_urls(&[mirrored, upstream_url.to_string()]);
-    download_to_file_from_candidates(downloader, &candidates, dest).await
+    download_to_file_from_candidates_reported(downloader, &candidates, dest, reporter).await
 }
 
 #[cfg(not(feature = "minimal"))]
 /// Download `dest` from the first candidate URL that succeeds, removing any partial file between
-/// attempts.
+/// attempts. Debug output is discarded; use `download_to_file_from_candidates_reported`.
 pub async fn download_to_file_from_candidates(
     downloader: &dyn Downloader,
     candidates: &[String],
     dest: &Path,
 ) -> Result<(), MdtError> {
+    download_to_file_from_candidates_reported(downloader, candidates, dest, &NoopReporter).await
+}
+
+#[cfg(not(feature = "minimal"))]
+/// [`download_to_file_from_candidates`], reporting each attempt through `reporter`.
+pub(crate) async fn download_to_file_from_candidates_reported(
+    downloader: &dyn Downloader,
+    candidates: &[String],
+    dest: &Path,
+    reporter: &dyn ProgressReporter,
+) -> Result<(), MdtError> {
     let mut last_err = None;
     for url in candidates {
-        match download_to_file(downloader, url, dest).await {
+        match download_to_file_reported(downloader, url, dest, reporter).await {
             Ok(()) => return Ok(()),
             Err(e) => {
-                eprintln!("[mdt] download_to_file: {url} failed, trying next: {e}");
+                debug_line(
+                    reporter,
+                    &format!("download_to_file: {url} failed, trying next: {e}"),
+                );
                 let _ = crate::io::remove_file(dest).await;
                 last_err = Some(e);
             }
         }
     }
-    Err(last_err.unwrap_or_else(|| {
-        MdtError::InvalidManifest("no reachable download source".to_string())
-    }))
+    Err(last_err
+        .unwrap_or_else(|| MdtError::InvalidManifest("no reachable download source".to_string())))
 }
 
 #[cfg(not(feature = "minimal"))]
 /// Mount `src` at `dst` using the cheapest link available (hardlink > symlink > copy).
 pub async fn copy_file(src: &Path, dst: &Path) -> Result<(), MdtError> {
-    VirtualDir::new(src, dst).mount().await
+    copy_file_reported(src, dst, &NoopReporter).await
+}
+
+#[cfg(not(feature = "minimal"))]
+/// [`copy_file`], reporting the chosen mount strategy through `reporter`.
+pub(crate) async fn copy_file_reported(
+    src: &Path,
+    dst: &Path,
+    reporter: &dyn ProgressReporter,
+) -> Result<(), MdtError> {
+    VirtualDir::new(src, dst)
+        .mount_with_reporter(reporter)
+        .await
 }
 
 #[cfg(not(feature = "minimal"))]
@@ -303,6 +366,8 @@ pub async fn copy_file(src: &Path, dst: &Path) -> Result<(), MdtError> {
 /// When `cache_dir` is set, the artifact is cached under `cache_dir/rel_path` with a persisted
 /// `.checksum` sidecar; warm hits are verified offline and copied into `dest`. Otherwise the file
 /// is downloaded straight into `dest` (still verified when a Maven checksum sidecar is reachable).
+///
+/// Debug output is discarded; use `download_artifact_verified_reported` to receive it.
 pub async fn download_artifact_verified(
     downloader: &dyn Downloader,
     upstream_url: &str,
@@ -312,6 +377,49 @@ pub async fn download_artifact_verified(
     cache_dir: Option<&Path>,
     rel_path: &str,
 ) -> Result<(), MdtError> {
+    download_artifact_verified_reported(
+        downloader,
+        upstream_url,
+        dest,
+        mirror,
+        urls,
+        cache_dir,
+        rel_path,
+        &NoopReporter,
+    )
+    .await
+}
+
+#[cfg(not(feature = "minimal"))]
+/// [`download_artifact_verified`], reporting the transfer and mount through `reporter`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn download_artifact_verified_reported(
+    downloader: &dyn Downloader,
+    upstream_url: &str,
+    dest: &Path,
+    mirror: &Mirror,
+    urls: &ManifestUrls,
+    cache_dir: Option<&Path>,
+    rel_path: &str,
+    reporter: &dyn ProgressReporter,
+) -> Result<(), MdtError> {
+    // Fast path: a `dest` that matches the persisted cache checksum needs no cache lookup, no
+    // network and no copy. Without a sidecar there is nothing to verify against, so we fall
+    // through instead of trusting a bare `exists()`.
+    if let Some(cache_dir) = cache_dir {
+        let cached_checksum =
+            PathBuf::from(format!("{}.checksum", cache_dir.join(rel_path).display()));
+        if read_checksum_sidecar(&cached_checksum)
+            .is_some_and(|expected| file_matches(dest, Some(&expected)))
+        {
+            debug_line(
+                reporter,
+                &format!("download_artifact_verified: {rel_path} already verified on disk"),
+            );
+            return Ok(());
+        }
+    }
+
     match cache_dir {
         Some(cache_dir) => {
             let cached = cache_dir.join(rel_path);
@@ -319,7 +427,7 @@ pub async fn download_artifact_verified(
 
             // Reuse a verified cache entry (offline: hash is read from the local sidecar).
             if file_matches(&cached, read_checksum_sidecar(&cached_checksum).as_deref()) {
-                return copy_file(&cached, dest).await;
+                return copy_file_reported(&cached, dest, reporter).await;
             }
 
             let _ = crate::io::remove_file(&cached).await;
@@ -329,10 +437,27 @@ pub async fn download_artifact_verified(
             let authoritative = fetch_checksum(downloader, upstream_url, mirror, urls).await;
             match &authoritative {
                 Some(expected) => {
-                    download_verified(downloader, upstream_url, &cached, expected, mirror, urls).await?;
+                    download_verified(
+                        downloader,
+                        upstream_url,
+                        &cached,
+                        expected,
+                        mirror,
+                        urls,
+                        reporter,
+                    )
+                    .await?;
                 }
                 None => {
-                    download_maven_fallback(downloader, upstream_url, &cached, mirror, urls).await?;
+                    download_maven_fallback_reported(
+                        downloader,
+                        upstream_url,
+                        &cached,
+                        mirror,
+                        urls,
+                        reporter,
+                    )
+                    .await?;
                 }
             }
 
@@ -341,11 +466,32 @@ pub async fn download_artifact_verified(
             if let Some(h) = hash {
                 crate::io::write(&cached_checksum, format!("{h}\n")).await?;
             }
-            copy_file(&cached, dest).await
+            copy_file_reported(&cached, dest, reporter).await
         }
         None => match fetch_checksum(downloader, upstream_url, mirror, urls).await {
-            Some(expected) => download_verified(downloader, upstream_url, dest, &expected, mirror, urls).await,
-            None => download_maven_fallback(downloader, upstream_url, dest, mirror, urls).await,
+            Some(expected) => {
+                download_verified(
+                    downloader,
+                    upstream_url,
+                    dest,
+                    &expected,
+                    mirror,
+                    urls,
+                    reporter,
+                )
+                .await
+            }
+            None => {
+                download_maven_fallback_reported(
+                    downloader,
+                    upstream_url,
+                    dest,
+                    mirror,
+                    urls,
+                    reporter,
+                )
+                .await
+            }
         },
     }
 }
@@ -377,6 +523,7 @@ async fn fetch_checksum(
 
 #[cfg(not(feature = "minimal"))]
 /// Download `url` to `dest` and verify its checksum against `expected` before moving it into place.
+#[allow(clippy::too_many_arguments)]
 async fn download_verified(
     downloader: &dyn Downloader,
     url: &str,
@@ -384,10 +531,11 @@ async fn download_verified(
     expected: &str,
     mirror: &Mirror,
     urls: &ManifestUrls,
+    reporter: &dyn ProgressReporter,
 ) -> Result<(), MdtError> {
     let tmp = PathBuf::from(format!("{}.mdt-download", dest.display()));
     let result = async {
-        download_maven_fallback(downloader, url, &tmp, mirror, urls).await?;
+        download_maven_fallback_reported(downloader, url, &tmp, mirror, urls, reporter).await?;
         let actual = compute_hash_for(&tmp, ChecksumAlgo::from_hash(expected));
         if actual.as_deref() != Some(expected) {
             return Err(MdtError::ChecksumMismatch {
@@ -485,8 +633,12 @@ fn compute_file_hash<D: Digest>(path: &Path) -> Option<String> {
 }
 
 #[cfg(not(feature = "minimal"))]
-/// Extract a JAR (ZIP) to a directory, skipping directories and `META-INF/`, with zip-slip
+/// Extract a JAR (ZIP) to a directory, skipping directories and `META-INF/`, with Zip Slip
 /// protection.
+///
+/// Every entry name is untrusted (a JAR is third-party input) and must pass
+/// `safe_path::validate_extract_path`; the first unsafe entry aborts the whole extraction with
+/// [`MdtError::UnsafeArchivePath`] instead of being skipped.
 pub async fn unzip_jar(src: &Path, dest: &Path) -> Result<(), MdtError> {
     let src = src.to_path_buf();
     let dest = dest.to_path_buf();
@@ -501,16 +653,15 @@ pub async fn unzip_jar(src: &Path, dest: &Path) -> Result<(), MdtError> {
             if entry.is_dir() || name.starts_with("META-INF/") {
                 continue;
             }
-            // zip-slip protection: reject path components that traverse upward.
-            if name.split(['/', '\\']).any(|c| c == "..") {
-                return Err(MdtError::LoaderInstallFailed(format!(
-                    "refusing to extract unsafe path: {name}"
-                )));
-            }
-            let out_path = dest.join(&name);
+            // Reject absolute paths, `..` components, Windows drive prefixes, NTFS alternate data
+            // streams and NUL bytes before anything touches the filesystem.
+            let out_path = crate::safe_path::validate_extract_path(&dest, &name)?;
             if let Some(parent) = out_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
+            // `File::create` follows links, so a symlink planted at the destination would redirect
+            // this write onto a file of the attacker's choosing.
+            crate::safe_path::reject_symlink_destination(&out_path)?;
             let mut out_file = std::fs::File::create(&out_path)?;
             std::io::copy(&mut entry, &mut out_file)?;
         }
@@ -521,12 +672,31 @@ pub async fn unzip_jar(src: &Path, dest: &Path) -> Result<(), MdtError> {
 
 #[cfg(not(feature = "minimal"))]
 /// Recursively copy a directory (used to flatten an installer's `maven/` into `libraries/`).
+///
+/// Debug output is discarded; use `copy_dir_recursive_reported` to receive it.
 pub async fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<(), MdtError> {
-    eprintln!("[mdt] copy_dir_recursive: {} -> {}", src.display(), dest.display());
+    copy_dir_recursive_reported(src, dest, &NoopReporter).await
+}
+
+#[cfg(not(feature = "minimal"))]
+/// [`copy_dir_recursive`], reporting the start/finish through `reporter`.
+pub(crate) async fn copy_dir_recursive_reported(
+    src: &Path,
+    dest: &Path,
+    reporter: &dyn ProgressReporter,
+) -> Result<(), MdtError> {
+    debug_line(
+        reporter,
+        &format!(
+            "copy_dir_recursive: {} -> {}",
+            src.display(),
+            dest.display()
+        ),
+    );
     let src = src.to_path_buf();
     let dest = dest.to_path_buf();
     let result = crate::io::spawn_blocking(move || copy_dir_sync(&src, &dest)).await?;
-    eprintln!("[mdt] copy_dir_recursive: done");
+    debug_line(reporter, "copy_dir_recursive: done");
     result
 }
 
@@ -535,15 +705,45 @@ fn copy_dir_sync(src: &Path, dest: &Path) -> Result<(), MdtError> {
     std::fs::create_dir_all(dest)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
+        let from = entry.path();
         let to = dest.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir_sync(&entry.path(), &to)?;
-        } else {
-            if let Some(parent) = to.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::copy(entry.path(), &to)?;
+
+        // `DirEntry::file_type` does not follow links. A symlink in the source would make the copy
+        // read (and then write) whatever it points at, so it is refused outright.
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            return Err(MdtError::UnsafeArchivePath {
+                entry: from.display().to_string(),
+                reason: "symbolic link in directory copy",
+            });
         }
+        if file_type.is_dir() {
+            copy_dir_sync(&from, &to)?;
+            continue;
+        }
+
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Replace a stale regular file, but never write through a symlink planted at the
+        // destination: the copy is created exclusively afterwards.
+        match std::fs::symlink_metadata(&to) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(MdtError::UnsafeArchivePath {
+                    entry: to.display().to_string(),
+                    reason: "destination is a symbolic link",
+                });
+            }
+            Ok(_) => std::fs::remove_file(&to)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let mut input = std::fs::File::open(&from)?;
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&to)?;
+        std::io::copy(&mut input, &mut output)?;
     }
     Ok(())
 }
@@ -615,10 +815,12 @@ pub async fn relocate_method_a(
 
 /// The version JSON path inside a version directory: `<dir>/<dir-name>.json`.
 pub(crate) fn version_json_path(dir: &Path) -> Result<PathBuf, MdtError> {
-    let name = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| MdtError::InvalidManifest(format!("version directory has no valid name: {}", dir.display())))?;
+    let name = dir.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        MdtError::InvalidManifest(format!(
+            "version directory has no valid name: {}",
+            dir.display()
+        ))
+    })?;
     Ok(dir.join(format!("{name}.json")))
 }
 
@@ -633,10 +835,16 @@ pub(crate) fn version_json_path(dir: &Path) -> Result<PathBuf, MdtError> {
 pub(crate) async fn read_vanilla_version_id(dir: &Path) -> Result<String, MdtError> {
     let path = version_json_path(dir)?;
     let text = crate::io::read_to_string(&path).await.map_err(|e| {
-        MdtError::InvalidManifest(format!("cannot read version JSON at {}: {e}", path.display()))
+        MdtError::InvalidManifest(format!(
+            "cannot read version JSON at {}: {e}",
+            path.display()
+        ))
     })?;
     let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
-        MdtError::InvalidManifest(format!("version JSON at {} is malformed: {e}", path.display()))
+        MdtError::InvalidManifest(format!(
+            "version JSON at {} is malformed: {e}",
+            path.display()
+        ))
     })?;
     value
         .get("inheritsFrom")
@@ -669,16 +877,30 @@ mod tests {
     #[cfg(not(feature = "minimal"))]
     #[test]
     fn dedup_urls_removes_duplicates_and_empties() {
-        let urls = vec!["a".to_string(), "".to_string(), "b".to_string(), "a".to_string()];
+        let urls = vec![
+            "a".to_string(),
+            "".to_string(),
+            "b".to_string(),
+            "a".to_string(),
+        ];
         assert_eq!(dedup_urls(&urls), vec!["a".to_string(), "b".to_string()]);
     }
 
     #[cfg(not(feature = "minimal"))]
     #[test]
     fn checksum_algo_infers_algorithm_from_length() {
-        assert!(matches!(ChecksumAlgo::from_hash(&"a".repeat(40)), Some(ChecksumAlgo::Sha1)));
-        assert!(matches!(ChecksumAlgo::from_hash(&"b".repeat(64)), Some(ChecksumAlgo::Sha256)));
-        assert!(matches!(ChecksumAlgo::from_hash(&"c".repeat(32)), Some(ChecksumAlgo::Md5)));
+        assert!(matches!(
+            ChecksumAlgo::from_hash(&"a".repeat(40)),
+            Some(ChecksumAlgo::Sha1)
+        ));
+        assert!(matches!(
+            ChecksumAlgo::from_hash(&"b".repeat(64)),
+            Some(ChecksumAlgo::Sha256)
+        ));
+        assert!(matches!(
+            ChecksumAlgo::from_hash(&"c".repeat(32)),
+            Some(ChecksumAlgo::Md5)
+        ));
         assert!(ChecksumAlgo::from_hash(&"z".repeat(40)).is_none());
         assert!(ChecksumAlgo::from_hash("").is_none());
     }
@@ -733,7 +955,7 @@ mod tests {
     }
 
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
     async fn read_vanilla_version_id_reads_id_field() {
         let dir = temp_dir("vvid");
         std::fs::create_dir_all(&dir).unwrap();
@@ -747,7 +969,7 @@ mod tests {
     }
 
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
     async fn read_vanilla_version_id_prefers_inherits_from() {
         let dir = temp_dir("vvid-inherits");
         std::fs::create_dir_all(&dir).unwrap();
@@ -765,7 +987,7 @@ mod tests {
     }
 
     #[cfg(feature = "tokio")]
-#[tokio::test]
+    #[tokio::test]
     async fn read_vanilla_version_id_fails_fast_on_missing_json() {
         let dir = temp_dir("vvid-missing");
         std::fs::create_dir_all(&dir).unwrap();
@@ -774,5 +996,121 @@ mod tests {
         assert!(matches!(err, MdtError::InvalidManifest(_)), "got {err:?}");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ===== unzip_jar (Zip Slip) =====
+
+    #[cfg(all(feature = "tokio", not(feature = "minimal")))]
+    /// Build a ZIP at `path` containing exactly `entries`, in order.
+    fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write;
+
+        let file = std::fs::File::create(path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        for (name, data) in entries {
+            writer
+                .start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[cfg(all(feature = "tokio", not(feature = "minimal")))]
+    #[tokio::test]
+    async fn unzip_jar_extracts_benign_entries_and_skips_meta_inf() {
+        let dir = tempfile::tempdir().unwrap();
+        let jar = dir.path().join("installer.jar");
+        let dest = dir.path().join("unpack");
+        write_zip(
+            &jar,
+            &[
+                ("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\n"),
+                ("maven/net/example/lib/1.0/lib-1.0.jar", b"jar-bytes"),
+            ],
+        );
+
+        unzip_jar(&jar, &dest).await.unwrap();
+
+        assert_eq!(
+            std::fs::read(dest.join("maven/net/example/lib/1.0/lib-1.0.jar")).unwrap(),
+            b"jar-bytes"
+        );
+        assert!(!dest.join("META-INF").exists(), "META-INF must be skipped");
+    }
+
+    #[cfg(all(feature = "tokio", not(feature = "minimal")))]
+    #[tokio::test]
+    async fn unzip_jar_rejects_parent_dir_entry() {
+        // Negative test: `../escape.txt` would land outside `dest`.
+        let dir = tempfile::tempdir().unwrap();
+        let jar = dir.path().join("evil.jar");
+        let dest = dir.path().join("unpack");
+        write_zip(&jar, &[("../escape.txt", b"pwned")]);
+
+        let err = unzip_jar(&jar, &dest).await.unwrap_err();
+        assert!(
+            matches!(err, MdtError::UnsafeArchivePath { .. }),
+            "got {err:?}"
+        );
+        assert!(
+            !dir.path().join("escape.txt").exists(),
+            "the traversal target must not be created"
+        );
+    }
+
+    #[cfg(all(feature = "tokio", not(feature = "minimal")))]
+    #[tokio::test]
+    async fn unzip_jar_rejects_absolute_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let jar = dir.path().join("evil.jar");
+        let dest = dir.path().join("unpack");
+        write_zip(&jar, &[("/tmp/mdt-absolute-escape.txt", b"pwned")]);
+
+        let err = unzip_jar(&jar, &dest).await.unwrap_err();
+        assert!(
+            matches!(err, MdtError::UnsafeArchivePath { .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[cfg(all(feature = "tokio", not(feature = "minimal")))]
+    #[tokio::test]
+    async fn unzip_jar_rejects_alternate_data_stream_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let jar = dir.path().join("evil.jar");
+        let dest = dir.path().join("unpack");
+        write_zip(&jar, &[("options.txt:hidden", b"pwned")]);
+
+        let err = unzip_jar(&jar, &dest).await.unwrap_err();
+        assert!(
+            matches!(err, MdtError::UnsafeArchivePath { .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[cfg(all(feature = "tokio", not(feature = "minimal")))]
+    #[tokio::test]
+    async fn unzip_jar_refuses_a_planted_symlink_destination() {
+        // Negative test: the entry name is harmless, but `dest/evil.txt` is already a symlink to a
+        // file outside `dest` — `File::create` would follow it.
+        let dir = tempfile::tempdir().unwrap();
+        let jar = dir.path().join("evil.jar");
+        let dest = dir.path().join("unpack");
+        let victim = dir.path().join("victim.txt");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(&victim, b"secret").unwrap();
+        write_zip(&jar, &[("evil.txt", b"pwned")]);
+
+        if !crate::test_support::try_symlink_file(&victim, &dest.join("evil.txt")) {
+            return; // no symlink privileges on this machine
+        }
+
+        let err = unzip_jar(&jar, &dest).await.unwrap_err();
+        assert!(
+            matches!(err, MdtError::UnsafeArchivePath { .. }),
+            "got {err:?}"
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"secret");
     }
 }

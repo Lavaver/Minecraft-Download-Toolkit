@@ -36,7 +36,8 @@ liteloader_base = "https://bmclapi2.bangbang93.com/liteloader/download"
 fabric_meta = "https://bmclapi2.bangbang93.com/fabric-meta"
 quilt_meta = "https://bmclapi2.bangbang93.com/quilt-meta"
 
-# Hosts whose URLs `apply_maven_mirror` must leave untouched (matched by substring).
+# Hosts whose URLs `apply_maven_mirror` must leave untouched. Matched against the URL's host
+# (exact or subdomain), never as a substring of the whole URL.
 maven_exclude = ["maven.quiltmc.org"]
 
 # URL rewriting applied by `ManifestUrls::apply_mirror` (asset / version-json URLs),

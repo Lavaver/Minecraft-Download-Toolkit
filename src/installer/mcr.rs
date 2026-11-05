@@ -100,9 +100,9 @@ pub fn scan_manifest(
 
             let mut combined = ScanResult::default();
             for handle in handles {
-                let part = handle
-                    .join()
-                    .map_err(|_| MdtError::UninstallFailed("scanner worker panicked".to_string()))??;
+                let part = handle.join().map_err(|_| {
+                    MdtError::UninstallFailed("scanner worker panicked".to_string())
+                })??;
                 combined.modified.extend(part.modified);
                 combined.created.extend(part.created);
             }
@@ -368,11 +368,17 @@ mod tests {
         let bad = dir.join("bad.bin");
         fs::write(&bad, b"tampered").unwrap();
         let manifest = vec![entry(&bad, b"expected")];
-        assert!(matches!(verify_manifest(&manifest), Err(MdtError::ChecksumMismatch { .. })));
+        assert!(matches!(
+            verify_manifest(&manifest),
+            Err(MdtError::ChecksumMismatch { .. })
+        ));
 
         let missing = dir.join("missing.bin");
         let manifest = vec![entry(&missing, b"expected")];
-        assert!(matches!(verify_manifest(&manifest), Err(MdtError::UninstallFailed(_))));
+        assert!(matches!(
+            verify_manifest(&manifest),
+            Err(MdtError::UninstallFailed(_))
+        ));
 
         fs::remove_dir_all(&dir).ok();
     }
