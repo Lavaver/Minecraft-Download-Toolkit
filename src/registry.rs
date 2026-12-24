@@ -11,6 +11,8 @@
 
 use std::path::PathBuf;
 
+use crate::security::is_safe_path_component;
+
 /// The canonical source name for vanilla Minecraft content.
 pub const VANILLA_SOURCE: &str = "mojang";
 
@@ -30,26 +32,56 @@ pub fn registry_root() -> PathBuf {
     home_dir().join(".mdt").join("registry")
 }
 
+/// Sanitize a caller-supplied path component so registry paths can never escape the registry root,
+/// even if a public helper is called with an untrusted version string.
+fn safe_component(value: &str) -> String {
+    if is_safe_path_component(value) {
+        return value.to_string();
+    }
+    let mut out: String = value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while out.ends_with([' ', '.']) {
+        out.pop();
+    }
+    if out.is_empty() || out == "." || out == ".." || out.starts_with('.') {
+        out = format!("_{out}");
+    }
+    out
+}
+
 /// The global cache dir for vanilla assets: `src/mojang/<minecraftVersion>/main`.
 #[must_use]
 pub fn vanilla_asset_dir(minecraft_version: &str) -> PathBuf {
     registry_root()
         .join("src")
         .join(VANILLA_SOURCE)
-        .join(minecraft_version)
+        .join(safe_component(minecraft_version))
         .join("main")
 }
 
 /// The global index cache dir for a source: `index/<source>/.cache`.
 #[must_use]
 pub fn index_cache_dir(source: &str) -> PathBuf {
-    registry_root().join("index").join(source).join(".cache")
+    registry_root()
+        .join("index")
+        .join(safe_component(source))
+        .join(".cache")
 }
 
 /// The global cache dir for a modloader + version: `<Modloader>/<version>`.
 #[must_use]
 pub fn modloader_dir(loader: &str, version: &str) -> PathBuf {
-    registry_root().join(loader).join(version)
+    registry_root()
+        .join(safe_component(loader))
+        .join(safe_component(version))
 }
 
 #[cfg(test)]

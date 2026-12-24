@@ -19,6 +19,7 @@ use crate::downloader::{self, DownloadTask};
 use crate::error::MdtError;
 use crate::mirror::Mirror;
 use crate::modloader::ModLoader;
+use crate::security::is_safe_path_component;
 use crate::urls::ManifestUrls;
 
 use super::mcr::{self, ScanResult};
@@ -39,6 +40,11 @@ pub async fn uninstall_modloader(
 ) -> Result<(), MdtError> {
     // 1. Identify the base Minecraft version from the on-disk version JSON `id` field.
     let mc_version = read_vanilla_version_id(vanilla_dir).await?;
+    if !is_safe_path_component(&mc_version) {
+        return Err(MdtError::InvalidManifest(format!(
+            "unsafe Minecraft version id in version JSON: {mc_version:?}"
+        )));
+    }
 
     // 2. Fetch the base manifest; the raw text is kept for step 6.
     let (vanilla_text, version_json) =
@@ -50,7 +56,7 @@ pub async fn uninstall_modloader(
     // 4. Multi-threaded scan → MCR markers.
     let vanilla_json_path = version_json_path(vanilla_dir)?;
     let marker_dir = vanilla_dir.join(".mdt-mcr");
-    let _ = crate::io::remove_dir_all(&marker_dir).await;
+    remove_marker_dir(&marker_dir).await;
 
     let manifest_for_scan = manifest.clone();
     let scan_dir = vanilla_dir.to_path_buf();
@@ -65,7 +71,7 @@ pub async fn uninstall_modloader(
     // 5. Execute: restore modified, download created, delete removed.
     execute_restore(downloader, mirror, concurrency, &scan, reporter).await?;
 
-    // 6. Rebuild the base Minecraft JSON.
+    // 6. Rebuild the base Minecraft JSON (io::write rejects a planted symlink and writes atomically).
     crate::io::write(&vanilla_json_path, &vanilla_text).await?;
 
     // 7. Full verification against the in-memory manifest table.
@@ -75,9 +81,25 @@ pub async fn uninstall_modloader(
         .map_err(|e| e.context(format!("uninstalling {}", loader.display_name())))?;
 
     // Success: drop the marker files now that the revert is complete.
-    let _ = crate::io::remove_dir_all(&marker_dir).await;
+    remove_marker_dir(&marker_dir).await;
 
     Ok(())
+}
+
+/// Remove the marker directory without ever following a symlink planted in its place.
+async fn remove_marker_dir(marker_dir: &Path) {
+    match std::fs::symlink_metadata(marker_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let _ = crate::io::remove_file(marker_dir).await;
+        }
+        Ok(meta) if meta.is_dir() => {
+            let _ = crate::io::remove_dir_all(marker_dir).await;
+        }
+        Ok(_) => {
+            let _ = crate::io::remove_file(marker_dir).await;
+        }
+        Err(_) => {}
+    }
 }
 
 /// Download/delete the files the scan flagged, reusing the SHA-1 verified downloader.

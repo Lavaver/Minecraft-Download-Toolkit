@@ -16,7 +16,9 @@ use crate::downloader::{self, AssetIndex, AssetIndexInfo, AssetObject, DownloadT
 use crate::error::MdtError;
 use crate::mirror::Mirror;
 use crate::registry;
-use crate::security::{is_safe_http_url, is_safe_path_component, is_sha1_hex};
+use crate::security::{
+    is_safe_manifest_url, is_safe_path_component, is_sha1_hex, redact_credentials,
+};
 use crate::urls::ManifestUrls;
 use crate::virtual_dir::{mount_all_with_reporter, VirtualDir, DEFAULT_MOUNT_CONCURRENCY};
 
@@ -49,7 +51,12 @@ impl AssetRegistry {
         reporter: &dyn ProgressReporter,
     ) -> Result<(), MdtError> {
         // The index descriptor comes from the version manifest: validate it before it becomes a
-        // filename (`<id>.json`) or a cache key (`<sha1>`).
+        // filename (`<id>.json`), a cache key (`<sha1>`) or a registry directory component.
+        if !is_safe_path_component(minecraft_version) {
+            return Err(MdtError::InvalidManifest(format!(
+                "unsafe Minecraft version for asset registry: {minecraft_version:?}"
+            )));
+        }
         if !is_safe_path_component(&asset_index.id) {
             return Err(MdtError::InvalidManifest(format!(
                 "unsafe asset index id: {:?}",
@@ -62,10 +69,11 @@ impl AssetRegistry {
                 asset_index.id, asset_index.sha1
             )));
         }
-        if !is_safe_http_url(&asset_index.url) {
+        if !is_safe_manifest_url(&asset_index.url) {
             return Err(MdtError::InvalidManifest(format!(
                 "asset index {:?} has an unsafe URL: {:?}",
-                asset_index.id, asset_index.url
+                asset_index.id,
+                redact_credentials(&asset_index.url)
             )));
         }
 
@@ -73,6 +81,7 @@ impl AssetRegistry {
             .join("assets")
             .join("indexes")
             .join(format!("{}.json", asset_index.id));
+        crate::safe_path::reject_symlink_ancestors(root, &local_index)?;
 
         // 1. Ensure the index JSON is on disk, via the global index cache.
         let cache_dir = registry::index_cache_dir(registry::VANILLA_SOURCE);
@@ -111,10 +120,21 @@ impl AssetRegistry {
                 "unsafe asset index id: {index_id:?}"
             )));
         }
+        if !is_safe_path_component(minecraft_version) {
+            return Err(MdtError::InvalidManifest(format!(
+                "unsafe Minecraft version for asset registry: {minecraft_version:?}"
+            )));
+        }
         let path = root
             .join("assets")
             .join("indexes")
             .join(format!("{index_id}.json"));
+        if crate::safe_path::is_symlink(&path) {
+            return Err(MdtError::InvalidManifest(format!(
+                "refusing to read asset index through a symbolic link: {}",
+                path.display()
+            )));
+        }
         let content = crate::io::read_to_string(&path).await?;
         let index: AssetIndex = serde_json::from_str(&content)?;
         Ok(Self::new(index, root, minecraft_version))
@@ -239,6 +259,16 @@ impl AssetRegistry {
         if objects.is_empty() {
             return Ok(());
         }
+        if crate::safe_path::is_symlink(&self.objects_dir) {
+            return Err(MdtError::UnsafeArchivePath {
+                entry: self.objects_dir.display().to_string(),
+                reason: "asset objects directory is a symbolic link",
+            });
+        }
+        for object in objects {
+            let target = object_path(&self.objects_dir, &object.hash);
+            crate::safe_path::reject_symlink_ancestors(&self.objects_dir, &target)?;
+        }
         let mounts: Vec<VirtualDir> = objects
             .iter()
             .map(|object| {
@@ -295,18 +325,35 @@ async fn fetch_index_file(
 /// are quarantined under a literal `invalid/` component instead.
 fn object_path(dir: &Path, hash: &str) -> PathBuf {
     if !is_sha1_hex(hash) {
-        return dir
-            .join("invalid")
-            .join(hash.replace(['/', '\\', ':'], "_"));
+        // Quarantine invalid hashes under a single sanitized component: separators, `..`, colons
+        // and control characters can never become a path traversal when the resulting path is used.
+        let mut safe: String = hash
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        while safe.ends_with([' ', '.']) {
+            safe.pop();
+        }
+        if safe.is_empty() || safe == "." || safe == ".." || safe.starts_with('.') {
+            safe.insert(0, '_');
+        }
+        return dir.join("invalid").join(safe);
     }
     dir.join(&hash[..2]).join(hash)
 }
 
 /// True if `path` exists with a size and SHA-1 matching `object` — i.e. a verified cache hit.
 fn cache_has(path: &Path, object: &AssetObject) -> bool {
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(_) => return false,
+    // Never follow a symlink planted in a cache directory: it could point outside the cache.
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) if !m.file_type().is_symlink() && m.is_file() => m,
+        _ => return false,
     };
     if meta.len() != object.size {
         return false;
@@ -314,8 +361,12 @@ fn cache_has(path: &Path, object: &AssetObject) -> bool {
     sha1_of_file(path).is_some_and(|hash| hash == object.hash)
 }
 
-/// Compute a file's SHA-1 synchronously, or `None` on any I/O error.
+/// Compute a file's SHA-1 synchronously, or `None` on any I/O error (or for a symlink).
 fn sha1_of_file(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
     let mut file = std::fs::File::open(path).ok()?;
     let mut hasher = Sha1::new();
     let mut buf = vec![0u8; 8192];
@@ -425,6 +476,50 @@ mod tests {
             let path = object_path(&cache, hostile);
             assert!(path.starts_with(&cache), "{hostile:?} escaped to {path:?}");
         }
+    }
+
+    #[test]
+    fn object_path_quarantines_dot_components_without_escaping() {
+        let cache = PathBuf::from("cache");
+        for hostile in [".", "..", "...", "../..", "../../../etc/passwd", "foo.."] {
+            let path = object_path(&cache, hostile);
+            assert!(path.starts_with(&cache), "{hostile:?} escaped to {path:?}");
+            assert!(
+                path.strip_prefix(&cache)
+                    .unwrap()
+                    .components()
+                    .all(|c| !matches!(c, std::path::Component::ParentDir)),
+                "{hostile:?} produced a traversing path {path:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn fetch_and_sync_rejects_a_traversing_minecraft_version() {
+        let root = unique_dir("version-traversal");
+        let http = HttpDownloader::new(reqwest::Client::new());
+        let mirror = Mirror::Mojang;
+        let urls = ManifestUrls::try_new(&mirror).unwrap();
+        let index = AssetIndexInfo {
+            id: "5".to_string(),
+            sha1: "a".repeat(40),
+            url: "https://example.com/i.json".to_string(),
+            size: 1,
+        };
+        let err = AssetRegistry::fetch_and_sync(
+            &root,
+            &index,
+            "../../escape",
+            &http,
+            &mirror,
+            &urls,
+            &StderrReporter::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, MdtError::InvalidManifest(_)), "got {err:?}");
+        assert!(!root.exists());
     }
 
     #[cfg(feature = "tokio")]

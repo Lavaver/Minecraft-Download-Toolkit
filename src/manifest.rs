@@ -9,6 +9,7 @@ use crate::error::MdtError;
 use crate::mc_version::McVersion;
 use crate::mirror::Mirror;
 use crate::modloader::ModLoader;
+use crate::security::{is_safe_http_url, is_safe_manifest_url, redact_credentials};
 use crate::urls::ManifestUrls;
 
 // ===== Minecraft version manifest =====
@@ -181,7 +182,23 @@ pub async fn fetch_version_json(
         .ok_or_else(|| MdtError::VersionNotFound(version.to_string()))?;
 
     let urls = ManifestUrls::try_new(mirror)?;
+    // The version entry URL comes from the remote version manifest. It must be a public http(s)
+    // endpoint so a poisoned manifest cannot turn the downloader into an SSRF proxy. The mirrored
+    // form is produced by trusted provider rules, so only its scheme is checked (a custom mirror
+    // may legitimately live on the LAN).
+    if !is_safe_manifest_url(&entry.url) {
+        return Err(MdtError::InvalidManifest(format!(
+            "version entry for {version} has an unsafe URL: {:?}",
+            redact_credentials(&entry.url)
+        )));
+    }
     let version_url = urls.apply_mirror(&entry.url, mirror);
+    if !is_safe_http_url(&version_url) {
+        return Err(MdtError::InvalidManifest(format!(
+            "mirror produced an unsafe URL for {version}: {:?}",
+            redact_credentials(&version_url)
+        )));
+    }
     let text = downloader.fetch(&version_url).await?;
     let version_json: crate::downloader::VersionJson =
         serde_json::from_str(&text).map_err(|e| {

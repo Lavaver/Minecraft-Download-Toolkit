@@ -12,7 +12,6 @@ use crate::registry;
 use crate::urls::ManifestUrls;
 use crate::virtual_dir::VirtualDir;
 use sha1::Sha1;
-use std::path::PathBuf;
 
 use super::version_json::{
     download_library, read_vanilla_launch_args, swap_loader_json_in_place, GeneratedLibrary,
@@ -48,7 +47,7 @@ pub async fn install(
     // Never trust a cached JAR because a file happens to exist: a planted or half-written
     // `liteloader-*.jar` would be mounted straight into `libraries/`. The cache is reused only when
     // it matches the SHA-1 persisted next to it; otherwise it is re-downloaded and re-hashed.
-    let checksum_path = PathBuf::from(format!("{}.checksum", cached.display()));
+    let checksum_path = crate::io::with_suffix(&cached, ".checksum");
     let cached_ok = super::read_checksum_sidecar(&checksum_path)
         .is_some_and(|expected| super::file_matches(&cached, Some(&expected)));
     if !cached_ok {

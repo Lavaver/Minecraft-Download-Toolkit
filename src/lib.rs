@@ -92,7 +92,7 @@
 //! mdt-minecraft = { version = "0.7", features = ["blocking"] }
 //! ```
 
-#[cfg(all(feature = "blocking", feature = "minimal"))]
+#[cfg(all(feature = "blocking", feature = "minimal", not(docsrs)))]
 compile_error!("Synchronous, blocking usage is not allowed in the minimal subset. Please make sure you have disabled the `blocking` feature, and enable `tokio` feature.");
 
 mod client;
@@ -119,6 +119,7 @@ pub mod mirror;
 pub mod modloader;
 #[cfg(not(feature = "minimal"))]
 pub mod registry;
+pub mod rules;
 pub mod urls;
 #[cfg(not(feature = "minimal"))]
 pub mod virtual_dir;
@@ -157,6 +158,10 @@ pub use manifest::{
 pub use mc_version::McVersion;
 pub use mirror::Mirror;
 pub use modloader::ModLoader;
+pub use rules::{
+    evaluate_rules, evaluate_rules_for, evaluate_rules_with_context, evaluate_rules_with_features,
+    OsRule, OsVersionRange, Rule, RuleContext,
+};
 pub use urls::{reload_runtime_providers, runtime_providers_error, ManifestUrls};
 #[cfg(not(feature = "minimal"))]
 pub use virtual_dir::{mount_all, mount_all_with_reporter, VirtualDir};
@@ -184,6 +189,23 @@ pub(crate) mod test_support {
 
         if let Err(e) = &result {
             eprintln!("[test] cannot create a symlink ({e}); the symlink test is skipped");
+        }
+        result.is_ok()
+    }
+
+    /// Create a directory symlink, returning `false` when the OS refuses.
+    pub(crate) fn try_symlink_dir(original: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        let result = std::os::unix::fs::symlink(original, link);
+        #[cfg(windows)]
+        let result = std::os::windows::fs::symlink_dir(original, link);
+        #[cfg(not(any(unix, windows)))]
+        let result: std::io::Result<()> = Err(std::io::Error::other("symlinks unsupported"));
+
+        if let Err(e) = &result {
+            eprintln!(
+                "[test] cannot create a directory symlink ({e}); the symlink test is skipped"
+            );
         }
         result.is_ok()
     }

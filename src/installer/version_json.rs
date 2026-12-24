@@ -12,14 +12,13 @@ use crate::error::MdtError;
 use crate::mirror::Mirror;
 use crate::modloader::ModLoader;
 use crate::registry;
-use crate::security::is_safe_manifest_url;
+use crate::security::{is_safe_manifest_url, is_safe_path_component, redact_credentials};
 use crate::urls::ManifestUrls;
 
 use super::{
-    copy_dir_recursive_reported, download_artifact_verified_reported,
-    download_maven_fallback_reported, ensure_empty_dir, libraries_dir, library_path_from_name,
-    loader_version_id, target_version_dir, unzip_jar, version_dir, InstallMethod, InstallRequest,
-    InstalledVersion,
+    copy_dir_recursive_reported, download_artifact_verified_reported, ensure_empty_dir,
+    libraries_dir, library_path_from_name, loader_version_id, target_version_dir, unzip_jar,
+    version_dir, InstallMethod, InstallRequest, InstalledVersion,
 };
 
 // ===== generated version JSON structures =====
@@ -154,6 +153,7 @@ pub async fn download_library(
 ) -> Result<(), MdtError> {
     let rel = library_path_from_name(name)?;
     let dest = libraries_dir(root).join(&rel);
+    crate::safe_path::reject_symlink_ancestors(root, &dest)?;
     // A bare `exists()` used to be enough to skip the download, which meant a planted or corrupted
     // jar survived every reinstall. Only skip when the copy on disk can be *verified* against the
     // persisted cache checksum; otherwise fall through to the verified download path.
@@ -235,6 +235,11 @@ pub(super) async fn swap_loader_json_in_place(
     mc_version: &str,
     loader_id: &str,
 ) -> Result<(), MdtError> {
+    if !is_safe_path_component(mc_version) || !is_safe_path_component(loader_id) {
+        return Err(MdtError::InvalidManifest(format!(
+            "unsafe version id while swapping loader JSON: mc={mc_version:?} loader={loader_id:?}"
+        )));
+    }
     let vanilla_json = target_dir.join(format!("{mc_version}.json"));
     let loader_json = target_dir.join(format!("{loader_id}.json"));
     let backup_json = target_dir.join(format!("{mc_version}.json.mcvanila"));
@@ -266,8 +271,7 @@ fn existing_library_is_verified(dest: &Path, registry_dir: Option<&Path>, rel: &
     let Some(registry_dir) = registry_dir else {
         return false;
     };
-    let sidecar =
-        std::path::PathBuf::from(format!("{}.checksum", registry_dir.join(rel).display()));
+    let sidecar = crate::io::with_suffix(&registry_dir.join(rel), ".checksum");
     super::read_checksum_sidecar(&sidecar)
         .is_some_and(|expected| super::file_matches(dest, Some(&expected)))
 }
@@ -320,7 +324,8 @@ pub async fn install_from_profile(
         // the cloud metadata service at 169.254.169.254.
         if !is_safe_manifest_url(base) {
             return Err(MdtError::InvalidManifest(format!(
-                "loader profile library {name:?} has an unsafe url: {base:?}"
+                "loader profile library {name:?} has an unsafe url: {:?}",
+                redact_credentials(base)
             )));
         }
         download_library(
@@ -373,16 +378,27 @@ pub async fn install_legacy_forge(
     target_dir: Option<&Path>,
     reporter: &dyn ProgressReporter,
 ) -> Result<InstalledVersion, MdtError> {
+    if !is_safe_path_component(mc_version) || !is_safe_path_component(loader_version) {
+        return Err(MdtError::InvalidManifest(format!(
+            "unsafe legacy Forge version identifiers: mc={mc_version:?} loader={loader_version:?}"
+        )));
+    }
     let temp = root.join(".mdt-forge-unpack");
     ensure_empty_dir(&temp).await?;
 
     let installer_jar = temp.join("installer.jar");
-    download_maven_fallback_reported(
+    let maven_version = format!("{mc_version}-{loader_version}");
+    let rel_path =
+        format!("net/minecraftforge/forge/{maven_version}/forge-{maven_version}-installer.jar");
+    let reg_dir = registry::modloader_dir(ModLoader::Forge.display_name(), loader_version);
+    download_artifact_verified_reported(
         downloader,
         installer_url,
         &installer_jar,
         mirror,
         urls,
+        Some(&reg_dir),
+        &rel_path,
         reporter,
     )
     .await?;
@@ -451,6 +467,11 @@ pub async fn read_vanilla_launch_args(
     root: &Path,
     mc_version: &str,
 ) -> Result<(Option<String>, Option<String>), MdtError> {
+    if !is_safe_path_component(mc_version) {
+        return Err(MdtError::InvalidManifest(format!(
+            "unsafe Minecraft version id: {mc_version:?}"
+        )));
+    }
     let dir = version_dir(root, mc_version);
     let vanilla_path = dir.join(format!("{mc_version}.json"));
     let backup_path = dir.join(format!("{mc_version}.json.mcvanila"));

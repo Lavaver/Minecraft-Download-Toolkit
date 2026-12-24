@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use crate::error::MdtError;
 use crate::modloader::ModLoader;
+use crate::security::is_safe_path_component;
 
 /// The dual-loader state of a version directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,8 +101,12 @@ pub fn loader_version_from_json_value(
     None
 }
 
-/// Read and parse a version JSON file, or `None` on any error.
+/// Read and parse a version JSON file, or `None` on any error (or if it is a symlink).
 fn read_json(path: &Path) -> Option<serde_json::Value> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
     let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
 }
@@ -157,6 +162,9 @@ pub fn detect_dual_loader_state(version_dir: &Path) -> DualLoaderState {
 
 /// The loader currently active in `<mc_version>.json`, if it is Fabric or Quilt.
 pub fn active_loader(version_dir: &Path, mc_version: &str) -> Option<ModLoader> {
+    if !is_safe_path_component(mc_version) {
+        return None;
+    }
     loader_from_json(&version_dir.join(format!("{mc_version}.json")))
 }
 
@@ -191,6 +199,10 @@ pub fn find_loader_json(
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name.starts_with(&prefix) && name.ends_with(".json") {
+            // Do not follow a symlink planted in place of a loader JSON.
+            if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+                continue;
+            }
             return Some(entry.path());
         }
     }
@@ -212,11 +224,12 @@ fn is_sharing_violation(e: &std::io::Error) -> bool {
     cfg!(windows) && e.raw_os_error() == Some(32)
 }
 
-/// `fs::copy` with a bounded retry on transient Windows file locks (sharing violation).
+/// Copy with a bounded retry on transient Windows file locks (sharing violation), never writing
+/// through a symlink planted at the destination.
 async fn copy_with_retry(src: &Path, dst: &Path) -> std::io::Result<u64> {
     let mut attempts = 0;
     loop {
-        return match crate::io::copy(src, dst).await {
+        return match crate::io::copy_replace_safe(src, dst).await {
             Ok(n) => Ok(n),
             Err(e) => {
                 if attempts < COPY_LOCK_RETRIES && is_sharing_violation(&e) {
@@ -247,6 +260,7 @@ pub async fn switch_loader_context(
     let mc_version = version_dir
         .file_name()
         .and_then(|n| n.to_str())
+        .filter(|name| is_safe_path_component(name))
         .ok_or_else(|| {
             MdtError::InvalidManifest(format!(
                 "version directory has no valid name: {}",

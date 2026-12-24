@@ -35,6 +35,11 @@ pub(crate) fn is_sha1_hex(value: &str) -> bool {
 /// internal addresses.
 #[must_use]
 pub(crate) fn is_safe_http_url(url: &str) -> bool {
+    // Raw whitespace/control characters are never valid in a URL and are parsed inconsistently
+    // across libraries (a classic filter-bypass vector).
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
     match split_authority(url) {
         Some((scheme, authority)) => {
             (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
@@ -81,7 +86,10 @@ pub(crate) fn is_safe_manifest_url(url: &str) -> bool {
 /// Split `scheme://authority…` into `(scheme, authority)`.
 fn split_authority(url: &str) -> Option<(&str, &str)> {
     let (scheme, rest) = url.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // WHATWG URL parsers treat `\` as a path separator for special schemes, so
+    // `http://127.0.0.1\@public.example/` reaches loopback with `public.example` as userinfo.
+    // Ending the authority at `\` too closes that confusion.
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
     Some((scheme, authority))
 }
 
@@ -107,13 +115,22 @@ fn is_public_host(host: &str) -> bool {
     // A trailing dot spells the same host as a fully-qualified name (`169.254.169.254.`), and the
     // resolver accepts it — so normalize before judging.
     let host = host.trim_end_matches('.');
-    if host.is_empty() {
+    if host.is_empty() || host.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
     if let Some(ip) = parse_host_ip(host) {
         return is_public_ip(ip);
     }
     let lower = host.to_ascii_lowercase();
+    // A colon in a host that did not parse as an IP literal is a malformed authority.
+    if lower.contains(':') {
+        return false;
+    }
+    // A single-label name (`intranet`, `metadata`, `router`) can only resolve on a local search
+    // domain; no public service is addressed without a dot.
+    if !lower.contains('.') {
+        return false;
+    }
     let is_local_name = lower == "localhost"
         || lower.ends_with(".localhost")
         || lower.ends_with(".local")
@@ -219,11 +236,41 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
         || segments[..6] == [0, 0, 0, 0, 0, 0]) // ::/96 IPv4-compatible
 }
 
-/// Whether `value` can be used as a single path component (an asset-index id, a cache key, ...).
-#[cfg(not(feature = "minimal"))]
+/// Whether `value` can be used as a single path component (a version id, a Maven coordinate part,
+/// an asset-index id, a cache key, ...).
+///
+/// Version strings, loader versions and asset-index ids all end up in `Path::join`. A value such as
+/// `../../something`, `C:\\evil` or `CON` would escape the target directory (or address a Windows
+/// device) when joined. Reject separators, drive/ADS colons, `.`/`..`, control characters (they also
+/// enable log injection) and Windows device names, and avoid trailing dots/spaces that Windows
+/// silently strips.
 #[must_use]
 pub(crate) fn is_safe_path_component(value: &str) -> bool {
-    !value.is_empty() && value != "." && value != ".." && !value.contains(['/', '\\', ':', '\0'])
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.contains(['/', '\\', ':', '\0'])
+        || value.chars().any(char::is_control)
+        || value.trim() != value
+        || value.ends_with('.')
+    {
+        return false;
+    }
+    !crate::safe_path::is_windows_device_name(value)
+}
+
+/// Whether every component of `value` is a safe relative path segment.
+///
+/// Used for Maven-relative paths (which arrive inside remote loader profiles) before they are
+/// joined onto a cache or library directory.
+#[must_use]
+pub(crate) fn is_safe_relative_path(value: &str) -> bool {
+    if value.is_empty() || value.starts_with('/') || value.starts_with('\\') {
+        return false;
+    }
+    value
+        .split(['/', '\\'])
+        .all(|component| !component.is_empty() && is_safe_path_component(component))
 }
 
 /// Whether `c` ends the authority (host) part of a URL.
@@ -415,6 +462,59 @@ mod tests {
             "data:text/plain,x",
         ] {
             assert!(!is_safe_manifest_url(url), "should be rejected: {url}");
+        }
+    }
+
+    #[test]
+    fn manifest_url_rejects_parser_confusions_and_internal_names() {
+        for url in [
+            // Backslash is a path separator to WHATWG parsers: this reaches loopback.
+            "http://127.0.0.1\\@public.example/x",
+            "http://intranet/x",
+            "http://metadata/x",
+            "http://example.com\n/x",
+            "http://example.com:80:80/x",
+            " https://example.com/x",
+        ] {
+            assert!(!is_safe_manifest_url(url), "should be rejected: {url}");
+        }
+    }
+
+    #[test]
+    fn path_component_validation_rejects_traversal_and_devices() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../x",
+            "a/b",
+            "a\\b",
+            "C:evil",
+            "evil\0x",
+            "line\nbreak",
+            "trailing.",
+            " leading",
+            "CON",
+            "nul.txt",
+            "COM1",
+            "LPT9.sys",
+        ] {
+            assert!(!is_safe_path_component(bad), "should reject {bad:?}");
+        }
+        for good in [
+            "1.20.1",
+            "24w14a",
+            "1.20.1+Fabric0.20.0",
+            "47.2.0",
+            "1.20.1-pre1",
+        ] {
+            assert!(is_safe_path_component(good), "should accept {good:?}");
+        }
+        assert!(is_safe_relative_path(
+            "net/fabricmc/fabric-loader/0.15.11/x.jar"
+        ));
+        for bad in ["../x", "a/../../b", "/abs", "a//b", "a\\..\\b", ""] {
+            assert!(!is_safe_relative_path(bad), "should reject {bad:?}");
         }
     }
 }

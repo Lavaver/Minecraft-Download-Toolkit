@@ -31,7 +31,7 @@ MDT 是一个帮你填满 `.minecraft` 目录的小库——原版版本、模�
 
 ```toml
 [dependencies]
-mdt-minecraft = "0.7.0"
+mdt-minecraft = "0.8.0"
 ```
 
 ## 快速上手
@@ -160,12 +160,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 三种传输形态，外加可选的终端扩展：
 
 ```toml
-mdt-minecraft = "0.7.0"                                                      # 异步（tokio + reqwest）——默认
-mdt-minecraft = { version = "0.7.0", default-features = false, features = ["blocking"] }  # 同步（ureq），无 tokio/reqwest
-mdt-minecraft = { version = "0.7.0", default-features = false, features = ["tokio", "minimal"] }  # 极简：仅原版下载
-mdt-minecraft = { version = "0.7.0", default-features = false }              # 纯引擎：自行注入 Downloader
-mdt-minecraft = { version = "0.7.0", features = ["tui"] }                    # + TUI
-mdt-minecraft = { version = "0.7.0", features = ["cli"] }                    # + CLI 和 TUI
+mdt-minecraft = "0.8.0"                                                      # 异步（tokio + reqwest）——默认
+mdt-minecraft = { version = "0.8.0", default-features = false, features = ["blocking"] }  # 同步（ureq），无 tokio/reqwest
+mdt-minecraft = { version = "0.8.0", default-features = false, features = ["tokio", "minimal"] }  # 极简：仅原版下载
+mdt-minecraft = { version = "0.8.0", default-features = false }              # 纯引擎：自行注入 Downloader
+mdt-minecraft = { version = "0.8.0", features = ["tui"] }                    # + TUI
+mdt-minecraft = { version = "0.8.0", features = ["cli"] }                    # + CLI 和 TUI
 ```
 
 `blocking` 特性会提供一个同名方法的同步 `BlockingClient`，其运行时依赖树不含 `tokio` 或 `reqwest`。`minimal` 特性只保留原版下载管线（`install_vanilla`、`versions`、`uninstall_modloader`）；未开启任何传输特性时，`build()` 会返回 `MdtError::MissingDownloader`，直到你注入自定义 `Downloader`。

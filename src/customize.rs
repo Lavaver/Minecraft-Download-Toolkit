@@ -19,6 +19,11 @@ use tokio::io::AsyncWriteExt;
 #[cfg(any(feature = "tokio", feature = "blocking"))]
 use crate::error::io_error;
 use crate::error::MdtError;
+use crate::security::is_sha1_hex;
+
+/// Upper bound on metadata payloads read into memory by [`Downloader::fetch`] (16 MiB).
+#[cfg(any(feature = "tokio", feature = "blocking"))]
+pub(crate) const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
 
 // ===== progress reporting =====
 
@@ -53,7 +58,7 @@ pub trait ProgressReporter: Send + Sync {
         &self,
         _downloaded_count: usize,
         _total_bytes: u64,
-        _elapsed: std::time::Duration,
+        _elapsed: Duration,
         _largest: Option<(&str, u64)>,
     ) {
     }
@@ -263,6 +268,20 @@ pub trait Downloader: Send + Sync {
         &'a self,
         url: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<String, MdtError>> + Send + 'a>>;
+
+    /// Stream `url` into `dest`, aborting if the body would exceed `max_bytes` (when set).
+    ///
+    /// The built-in transports enforce the limit while streaming, so an oversized response is
+    /// rejected before it can exhaust disk space. The default implementation delegates to
+    /// [`Downloader::download`] for custom transports.
+    fn download_bounded<'a>(
+        &'a self,
+        url: &'a str,
+        dest: &'a Path,
+        _max_bytes: Option<u64>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), MdtError>> + Send + 'a>> {
+        self.download(url, dest)
+    }
 }
 
 /// The default [`Downloader`], backed by a [`reqwest::Client`].
@@ -280,6 +299,81 @@ impl HttpDownloader {
     }
 }
 
+/// Open `dest` for a download, refusing to write through a symlink and creating exclusively.
+#[cfg(feature = "tokio")]
+async fn create_download_file(dest: &Path) -> Result<tokio::fs::File, MdtError> {
+    match tokio::fs::symlink_metadata(dest).await {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(MdtError::UnsafeArchivePath {
+                entry: dest.display().to_string(),
+                reason: "download destination is a symbolic link",
+            });
+        }
+        Ok(meta) if meta.is_dir() => {
+            return Err(MdtError::IoError(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("download destination is a directory: {}", dest.display()),
+            )));
+        }
+        Ok(_) => tokio::fs::remove_file(dest)
+            .await
+            .map_err(|e| io_error(e, "during download"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_error(e, "during download")),
+    }
+    tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .await
+        .map_err(|e| io_error(e, "during download"))
+}
+
+#[cfg(feature = "tokio")]
+async fn download_http(
+    client: reqwest::Client,
+    url: String,
+    dest: PathBuf,
+    max_bytes: Option<u64>,
+) -> Result<(), MdtError> {
+    let resp = client.get(&url).send().await?.error_for_status()?;
+    if let Some(max) = max_bytes {
+        if let Some(len) = resp.content_length() {
+            if len > max {
+                return Err(MdtError::InvalidManifest(format!(
+                    "download response exceeds the expected {max}-byte size"
+                )));
+            }
+        }
+    }
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let mut file = create_download_file(&dest).await?;
+    let mut stream = resp.bytes_stream();
+    let mut written = 0u64;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        written = written.saturating_add(chunk.len() as u64);
+        if let Some(max) = max_bytes {
+            if written > max {
+                drop(file);
+                let _ = tokio::fs::remove_file(&dest).await;
+                return Err(MdtError::InvalidManifest(format!(
+                    "download response exceeds the expected {max}-byte size"
+                )));
+            }
+        }
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| io_error(e, "during download"))?;
+    }
+    file.flush()
+        .await
+        .map_err(|e| io_error(e, "during download"))?;
+    Ok(())
+}
+
 #[cfg(feature = "tokio")]
 impl Downloader for HttpDownloader {
     fn download<'a>(
@@ -290,25 +384,19 @@ impl Downloader for HttpDownloader {
         let client = self.client.clone();
         let url = url.to_string();
         let dest = dest.to_path_buf();
-        Box::pin(async move {
-            let resp = client.get(&url).send().await?.error_for_status()?;
-            if let Some(parent) = dest.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            let mut file = tokio::fs::File::create(&dest)
-                .await
-                .map_err(|e| io_error(e, "during download"))?;
-            let mut stream = resp.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                file.write_all(&chunk?)
-                    .await
-                    .map_err(|e| io_error(e, "during download"))?;
-            }
-            file.flush()
-                .await
-                .map_err(|e| io_error(e, "during download"))?;
-            Ok(())
-        })
+        Box::pin(download_http(client, url, dest, None))
+    }
+
+    fn download_bounded<'a>(
+        &'a self,
+        url: &'a str,
+        dest: &'a Path,
+        max_bytes: Option<u64>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), MdtError>> + Send + 'a>> {
+        let client = self.client.clone();
+        let url = url.to_string();
+        let dest = dest.to_path_buf();
+        Box::pin(download_http(client, url, dest, max_bytes))
     }
 
     fn fetch<'a>(
@@ -324,7 +412,25 @@ impl Downloader for HttpDownloader {
                 .send()
                 .await?
                 .error_for_status()?;
-            Ok(resp.text().await?)
+            if let Some(len) = resp.content_length() {
+                if len > MAX_METADATA_BYTES as u64 {
+                    return Err(MdtError::InvalidManifest(format!(
+                        "metadata response exceeds the {MAX_METADATA_BYTES}-byte limit"
+                    )));
+                }
+            }
+            let mut buf = Vec::new();
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk?;
+                if buf.len().saturating_add(chunk.len()) > MAX_METADATA_BYTES {
+                    return Err(MdtError::InvalidManifest(format!(
+                        "metadata response exceeds the {MAX_METADATA_BYTES}-byte limit"
+                    )));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(String::from_utf8_lossy(&buf).into_owned())
         })
     }
 }
@@ -337,6 +443,139 @@ impl Downloader for HttpDownloader {
 #[derive(Default)]
 pub struct UreqDownloader;
 
+/// Open `dest` for a synchronous download, refusing symlinks and creating exclusively.
+#[cfg(feature = "blocking")]
+fn create_download_file_sync(dest: &Path) -> Result<std::fs::File, MdtError> {
+    match std::fs::symlink_metadata(dest) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(MdtError::UnsafeArchivePath {
+                entry: dest.display().to_string(),
+                reason: "download destination is a symbolic link",
+            });
+        }
+        Ok(meta) if meta.is_dir() => {
+            return Err(MdtError::IoError(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("download destination is a directory: {}", dest.display()),
+            )));
+        }
+        Ok(_) => std::fs::remove_file(dest).map_err(|e| io_error(e, "during download"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_error(e, "during download")),
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .map_err(|e| io_error(e, "during download"))
+}
+
+/// Resolve a redirect `Location` against `base` without depending on the URL crate.
+///
+/// Handles absolute, scheme-relative (`//host/...`), absolute-path and relative-path forms. The
+/// caller re-validates the resulting URL as a public http(s) endpoint before following it.
+#[cfg(feature = "blocking")]
+fn resolve_redirect_url(base: &str, location: &str) -> Option<String> {
+    let location = location.trim();
+    if location.is_empty() {
+        return None;
+    }
+    if let Some((scheme, _)) = location.split_once("://") {
+        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+            return Some(location.to_string());
+        }
+        return None;
+    }
+    let (scheme, rest) = base.split_once("://")?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if let Some(proto_relative) = location.strip_prefix("//") {
+        return Some(format!("{scheme}://{proto_relative}"));
+    }
+    if location.starts_with('/') {
+        return Some(format!("{scheme}://{authority}{location}"));
+    }
+    let path_and_rest = &rest[authority_end..];
+    let path = path_and_rest.split(['?', '#']).next().unwrap_or("/");
+    let directory = match path.rfind('/') {
+        Some(index) => &path[..=index],
+        None => "/",
+    };
+    Some(format!("{scheme}://{authority}{directory}{location}"))
+}
+
+/// Perform a ureq GET, manually following redirects while re-validating every hop against the
+/// SSRF policy (ureq's built-in redirect follower would happily reach loopback/metadata).
+#[cfg(feature = "blocking")]
+fn ureq_get_safe(url: &str) -> Result<ureq::Response, MdtError> {
+    let agent = ureq::AgentBuilder::new().redirects(0).build();
+    let mut current = url.to_string();
+    for _ in 0..=10 {
+        let resp = match agent.get(&current).call() {
+            Ok(resp) => resp,
+            Err(ureq::Error::Status(code, resp)) if (300..400).contains(&code) => resp,
+            Err(e) => return Err(e.into()),
+        };
+        let status = resp.status();
+        if !(300..400).contains(&status) {
+            return Ok(resp);
+        }
+        let Some(location) = resp.header("location") else {
+            return Ok(resp);
+        };
+        let Some(next) = resolve_redirect_url(&current, location) else {
+            return Err(MdtError::InvalidManifest(
+                "redirect to an unsafe or unsupported URL was blocked".to_string(),
+            ));
+        };
+        if !crate::security::is_safe_manifest_url(&next) {
+            return Err(MdtError::InvalidManifest(format!(
+                "redirect to an unsafe or internal URL was blocked: {:?}",
+                redact_credentials(&next)
+            )));
+        }
+        current = next;
+    }
+    Err(MdtError::InvalidManifest("too many redirects".to_string()))
+}
+
+#[cfg(feature = "blocking")]
+fn download_ureq(url: &str, dest: &Path, max_bytes: Option<u64>) -> Result<(), MdtError> {
+    let resp = ureq_get_safe(url)?;
+    if let Some(max) = max_bytes {
+        if let Some(len) = resp
+            .header("Content-Length")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            if len > max {
+                return Err(MdtError::InvalidManifest(format!(
+                    "download response exceeds the expected {max}-byte size"
+                )));
+            }
+        }
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| io_error(e, "during download"))?;
+    }
+    let mut out = create_download_file_sync(dest)?;
+    let mut reader = resp.into_reader();
+    if let Some(max) = max_bytes {
+        let mut limited = std::io::Read::take(&mut reader, max.saturating_add(1));
+        let written =
+            std::io::copy(&mut limited, &mut out).map_err(|e| io_error(e, "during download"))?;
+        if written > max {
+            drop(out);
+            let _ = std::fs::remove_file(dest);
+            return Err(MdtError::InvalidManifest(format!(
+                "download response exceeds the expected {max}-byte size"
+            )));
+        }
+    } else {
+        std::io::copy(&mut reader, &mut out).map_err(|e| io_error(e, "during download"))?;
+    }
+    Ok(())
+}
+
 #[cfg(feature = "blocking")]
 impl Downloader for UreqDownloader {
     fn download<'a>(
@@ -346,17 +585,18 @@ impl Downloader for UreqDownloader {
     ) -> Pin<Box<dyn Future<Output = Result<(), MdtError>> + Send + 'a>> {
         let url = url.to_string();
         let dest = dest.to_path_buf();
-        Box::pin(async move {
-            let resp = ureq::get(&url).call().map_err(MdtError::from)?;
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| io_error(e, "during download"))?;
-            }
-            let mut out =
-                std::fs::File::create(&dest).map_err(|e| io_error(e, "during download"))?;
-            let mut reader = resp.into_reader();
-            std::io::copy(&mut reader, &mut out).map_err(|e| io_error(e, "during download"))?;
-            Ok(())
-        })
+        Box::pin(async move { download_ureq(&url, &dest, None) })
+    }
+
+    fn download_bounded<'a>(
+        &'a self,
+        url: &'a str,
+        dest: &'a Path,
+        max_bytes: Option<u64>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), MdtError>> + Send + 'a>> {
+        let url = url.to_string();
+        let dest = dest.to_path_buf();
+        Box::pin(async move { download_ureq(&url, &dest, max_bytes) })
     }
 
     fn fetch<'a>(
@@ -365,8 +605,17 @@ impl Downloader for UreqDownloader {
     ) -> Pin<Box<dyn Future<Output = Result<String, MdtError>> + Send + 'a>> {
         let url = url.to_string();
         Box::pin(async move {
-            let resp = ureq::get(&url).call().map_err(MdtError::from)?;
-            resp.into_string().map_err(MdtError::from)
+            let resp = ureq_get_safe(&url)?;
+            let mut reader = std::io::Read::take(resp.into_reader(), MAX_METADATA_BYTES as u64 + 1);
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut reader, &mut buf)
+                .map_err(|e| io_error(e, "reading metadata"))?;
+            if buf.len() > MAX_METADATA_BYTES {
+                return Err(MdtError::InvalidManifest(format!(
+                    "metadata response exceeds the {MAX_METADATA_BYTES}-byte limit"
+                )));
+            }
+            Ok(String::from_utf8_lossy(&buf).into_owned())
         })
     }
 }
@@ -398,26 +647,77 @@ impl FsRegistryCache {
         FsRegistryCache { root: root.into() }
     }
 
-    fn path(&self, hash: &str) -> PathBuf {
-        self.root.join(&hash[..2]).join(hash)
+    fn path(&self, hash: &str) -> Option<PathBuf> {
+        // A key that is not a 40-char SHA-1 would panic on `[..2]` or escape the cache root.
+        if !is_sha1_hex(hash) {
+            return None;
+        }
+        Some(self.root.join(&hash[..2]).join(hash))
     }
 }
 
 impl RegistryCache for FsRegistryCache {
     fn has(&self, hash: &str) -> bool {
-        self.path(hash).is_file()
+        self.path(hash).is_some_and(|path| {
+            std::fs::symlink_metadata(path)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+        })
     }
 
     fn get(&self, hash: &str) -> Option<Vec<u8>> {
-        std::fs::read(self.path(hash)).ok()
+        let path = self.path(hash)?;
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        std::fs::read(path).ok()
     }
 
     fn put(&self, hash: &str, data: &[u8]) -> std::io::Result<()> {
-        let path = self.path(hash);
+        use std::io::Write;
+
+        let path = self.path(hash).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cache key must be a 40-character SHA-1 hex digest",
+            )
+        })?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, data)
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refusing to write cache entry through a symbolic link",
+                ));
+            }
+            Ok(meta) if meta.is_dir() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "cache entry path is a directory",
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        // Write atomically through an exclusive temp file, then rename into place.
+        let tmp = crate::io::temp_sibling(&path);
+        let result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            file.write_all(data)?;
+            file.flush()?;
+            drop(file);
+            std::fs::rename(&tmp, &path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
     }
 }
 
@@ -505,6 +805,34 @@ mod tests {
         assert_eq!(format_duration(Duration::from_secs(59)), "59s");
         assert_eq!(format_duration(Duration::from_secs(83)), "1m23s");
         assert_eq!(format_duration(Duration::from_secs(3723)), "1h2m3s");
+    }
+
+    #[test]
+    fn fs_registry_cache_rejects_unsafe_keys() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("mdt-cache-hostile-{}-{nonce}", std::process::id()));
+        let cache = FsRegistryCache::new(&dir);
+        for hostile in [
+            "",
+            "ab",
+            "../escape",
+            "../../../../etc/passwd",
+            "zz/yy",
+            "c:\\x",
+        ] {
+            assert!(!cache.has(hostile), "{hostile:?}");
+            assert!(cache.get(hostile).is_none(), "{hostile:?}");
+            let err = cache.put(hostile, b"x").unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{hostile:?}");
+        }
+        assert!(
+            !dir.exists(),
+            "invalid keys must not create cache directories"
+        );
     }
 
     #[test]

@@ -1,5 +1,69 @@
 # Changelog
 
+## [0.8.0] | Features Update
+
+> [!IMPORTANT]
+> Breaking changes for code that matched on error payload types or constructed `OsRule` literals:
+> `MdtError::NetworkError` / `UreqError` now carry a credential-redacted `String` instead of the raw
+> transport error, and `OsRule` gained `version` / `version_range` fields (moved to the new `rules`
+> module and re-exported from `downloader`). Everything else is additive or bug-fixing.
+
+### Complete Mojang `rules` evaluation
+
+- **New `mdt::rules` module** — the old OS-only `evaluate_rules` moved out of `downloader.rs` into
+  `src/rules.rs` and is now a complete implementation of Mojang's manifest rule system (the old
+  path `mdt::downloader::{Rule, OsRule, evaluate_rules}` is re-exported for compatibility, and the
+  types/functions are also exported at the crate root).
+- **Full condition support** — rules evaluate `action` (`allow` / `disallow`), `os.name`
+  (`windows` / `osx` / `linux`), `os.arch` (`x86`, `x86_64`, `arm64`, plus aliases and other exact
+  architecture names), `os.version` (regular expression via the new `regex` dependency), and
+  `os.versionRange` (`[min, max)`, numeric dotted comparison) and `features` (boolean launcher
+  switches; unset features default to `false`; an empty feature map is vacuously true).
+- **Ordered evaluation semantics** — missing `rules` allows, `Some([])` denies, matching rules
+  override the current decision in order and the last matching rule wins; unknown actions are
+  ignored; every specified condition must match (AND).
+- **Injectable `RuleContext`** — `RuleContext::new` / `current()` plus `with_os_name`,
+  `with_os_arch`, `with_os_version`, `with_feature`, `with_features`. `current()` detects the host
+  OS/architecture and best-effort OS version (Windows `ver` output, macOS `sw_vers`, Linux
+  `/etc/os-release` / kernel release) with an `MDT_OS_VERSION` override.
+- **New evaluation APIs** — `evaluate_rules`, `evaluate_rules_with_context`,
+  `evaluate_rules_for`, `evaluate_rules_with_features`, `Rule::matches`,
+  `Rule::action_effect`; `build_tasks_from_version_json_with_context` lets callers apply rules with
+  custom OS/feature context (natives classifier selection follows the context OS too).
+- **Tests** — unit and integration coverage for default/empty policies, ordering, OS names and
+  architectures, version regex, version ranges, feature combinations, JSON deserialization,
+  unknown actions, numeric version comparison and context-driven task filtering.
+
+### Security hardening
+
+- **SSRF hardening** — URLs from remote metadata (`version.json` client/libraries/asset index, version
+  manifest entries, loader profiles) are validated against a public-host policy that rejects
+  loopback, private, link-local, CGNAT, metadata, multicast, IPv6 mapped forms, legacy numeric IPv4
+  notations, local names, single-label hosts, whitespace/control characters, and backslash authority
+  confusion. Redirects are re-validated on every hop for both `reqwest` and `ureq` (the latter now
+  follows redirects manually); runtime provider endpoints and rewrite targets must be http(s) URLs.
+- **Path traversal & symlink defense** — version/loader IDs, version directory names, Maven
+  coordinates, asset index IDs, registry/cache keys and relative artifact paths are validated or
+  sanitized; extraction and copies reject symlinked roots, symlinked intermediate directories and
+  planted destination links. Atomic safe-write (`temp` + `create_new` + rename) and safe
+  copy-replace helpers replace raw `write`/`copy` across JSON, marker, cache, dual-loader and
+  installer paths; read paths refuse to follow symlinked version JSONs, asset indexes, cache
+  entries, checksum sidecars and hashed files.
+- **Archive & resource exhaustion limits** — ZIP/JAR extraction enforces entry-count, per-entry and
+  total decompressed size limits (Zip Bomb defense), metadata fetches are capped at 16 MiB, and
+  download streams enforce the manifest-declared byte size while streaming; total byte accounting is
+  saturation-safe.
+- **Credential redaction extended** — network errors (`NetworkError` / `UreqError`), error contexts,
+  runtime provider TOML parse errors, manifest/profile/asset URL errors and debug lines all redact
+  URL userinfo; `FailedDownload` already redacted.
+- **Transport/cache/process hardening** — `FsRegistryCache` rejects non-SHA-1 keys and symlinked
+  entries; runtime provider configs reject symlinks, non-regular or oversized files; Java detection
+  only accepts absolute `JAVA_HOME` / `PATH` entries and probes candidates, avoiding current-directory
+  `java.exe` hijacking; runtime provider config parse errors no longer expose raw file content.
+- **Tests** — additional security tests cover SSRF URL shapes, traversal identifiers, Maven
+  coordinate hardening, symlink destinations and ancestors, extraction limits, cache keys,
+  credential redaction, runtime provider validation and bounded downloads.
+
 ## [0.7.0] | Security hardening & observability
 
 > [!IMPORTANT]

@@ -65,14 +65,17 @@ impl std::fmt::Debug for FailedDownload {
 #[derive(Debug, Error)]
 pub enum MdtError {
     /// An HTTP request failed (DNS, TLS, status code, streaming, ...).
+    ///
+    /// The message is stored already credential-redacted: request errors from the HTTP stack can
+    /// include the URL, and a mirror URL may embed `user:pass@`.
     #[cfg(feature = "tokio")]
     #[error("network error: {0}")]
-    NetworkError(#[from] reqwest::Error),
+    NetworkError(String),
 
-    /// A synchronous (Ureq) HTTP request failed.
+    /// A synchronous (Ureq) HTTP request failed (credential-redacted).
     #[cfg(feature = "blocking")]
     #[error("network error: {0}")]
-    UreqError(#[from] ureq::Error),
+    UreqError(String),
 
     /// A payload could not be deserialized as JSON.
     #[error("JSON parse error: {0}")]
@@ -197,9 +200,24 @@ impl MdtError {
     #[must_use]
     pub fn context(self, context: impl Into<String>) -> Self {
         MdtError::Context {
-            context: context.into(),
+            // Contexts often embed the URL being fetched; never let a credential ride along.
+            context: redact_credentials(&context.into()),
             source: Box::new(self),
         }
+    }
+}
+
+#[cfg(feature = "tokio")]
+impl From<reqwest::Error> for MdtError {
+    fn from(error: reqwest::Error) -> Self {
+        MdtError::NetworkError(redact_credentials(&error.to_string()))
+    }
+}
+
+#[cfg(feature = "blocking")]
+impl From<ureq::Error> for MdtError {
+    fn from(error: ureq::Error) -> Self {
+        MdtError::UreqError(redact_credentials(&error.to_string()))
     }
 }
 
@@ -243,6 +261,18 @@ mod tests {
             wrapped.to_string(),
             "installing Forge 1.20.1: Java runtime not found: install Java 8+ or 17+ and retry"
         );
+    }
+
+    #[test]
+    fn context_redacts_embedded_credentials() {
+        let wrapped = MdtError::JavaNotFound
+            .context("fetching https://alice:hunter2@mirror.example/a.jar failed");
+        let rendered = format!("{wrapped} {wrapped:?}");
+        assert!(
+            !rendered.contains("alice") && !rendered.contains("hunter2"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("mirror.example/a.jar"), "{rendered}");
     }
 
     #[test]

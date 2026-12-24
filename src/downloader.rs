@@ -13,7 +13,7 @@ use futures::stream::{self, StreamExt};
 use futures::FutureExt;
 
 use crate::customize::{debug_line, redact_credentials, Downloader, ProgressReporter};
-use crate::security::{is_safe_http_url, is_sha1_hex};
+use crate::security::{is_safe_manifest_url, is_safe_path_component, is_sha1_hex};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 #[cfg(feature = "tokio")]
@@ -27,18 +27,12 @@ use crate::urls::ManifestUrls;
 
 // ===== 1. data structures =====
 
-#[derive(Deserialize, Serialize, Debug, Clone)]
-pub struct Rule {
-    pub action: String,
-    pub os: Option<OsRule>,
-    pub features: Option<HashMap<String, bool>>,
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone)]
-pub struct OsRule {
-    pub name: Option<String>,
-    pub arch: Option<String>,
-}
+// Rule parsing/evaluation lives in the dedicated `rules` module; keep these re-exports so the
+// historical `mdt::downloader::{Rule, OsRule, evaluate_rules}` paths keep working.
+pub use crate::rules::{
+    evaluate_rules, evaluate_rules_for, evaluate_rules_with_context, evaluate_rules_with_features,
+    OsRule, OsVersionRange, Rule, RuleContext,
+};
 
 #[derive(Deserialize, Serialize, Debug, Clone, Default)]
 pub struct LibraryDownloads {
@@ -112,46 +106,6 @@ pub struct DownloadTask {
     pub by: Option<String>,
 }
 
-// ===== 3. rule evaluation =====
-
-/// Evaluate whether the current platform should download this library.
-fn evaluate_rules(rules: &Option<Vec<Rule>>) -> bool {
-    // Mojang 你不干人事.png
-    let Some(rules) = rules else {
-        return true;
-    };
-    let os_name = std::env::consts::OS;
-    let os_arch = std::env::consts::ARCH;
-
-    let mut allowed = false;
-    for rule in rules {
-        if rule.features.is_some() {
-            continue;
-        }
-
-        let os_match = rule.os.as_ref().is_none_or(|os| {
-            let name_ok = os.name.as_ref().is_none_or(|n| match n.as_str() {
-                "windows" => os_name == "windows",
-                "osx" => os_name == "macos",
-                "linux" => os_name == "linux",
-                _ => false,
-            });
-            let arch_ok = os.arch.as_ref().is_none_or(|a| match a.as_str() {
-                "x86" => os_arch == "x86",
-                "x86_64" => os_arch == "x86_64",
-                "arm64" => os_arch == "aarch64",
-                _ => false,
-            });
-            name_ok && arch_ok
-        });
-
-        if os_match {
-            allowed = rule.action == "allow";
-        }
-    }
-    allowed
-}
-
 // ===== 4. download execution =====
 
 /// Execute a batch of download tasks concurrently, verifying each against its SHA-1.
@@ -174,7 +128,9 @@ pub async fn execute_downloads(
 
     let concurrency = concurrency.max(1);
     let total = tasks.len();
-    let total_bytes: u64 = tasks.iter().map(|t| t.size).sum();
+    let total_bytes: u64 = tasks
+        .iter()
+        .fold(0u64, |acc, task| acc.saturating_add(task.size));
     let report_every = (total / 10).max(1);
     let start = Instant::now();
 
@@ -389,13 +345,39 @@ async fn download_from_url(
     let tmp = temp_path(&task.dest_path);
 
     let result = async {
-        downloader.download(url, &tmp).await?;
+        let max_bytes = (task.size > 0).then_some(task.size);
+        downloader.download_bounded(url, &tmp, max_bytes).await?;
+        // A custom transport could have created a symlink; never hash or move a link.
+        if crate::safe_path::is_symlink(&tmp) {
+            return Err(MdtError::UnsafeArchivePath {
+                entry: tmp.display().to_string(),
+                reason: "download destination is a symbolic link",
+            });
+        }
+        // Enforce the manifest-declared size before hashing, so an oversized response cannot make
+        // us read an arbitrarily large file just to discover it is wrong.
+        if task.size > 0 {
+            let meta = crate::io::metadata(&tmp).await?;
+            if meta.len() != task.size {
+                return Err(MdtError::ChecksumMismatch {
+                    path: task.dest_path.display().to_string(),
+                    expected: format!("{} (size {} bytes)", task.sha1, task.size),
+                    actual: format!("size {} bytes", meta.len()),
+                });
+            }
+        }
         let actual = sha1_file(&tmp).await?;
         if actual != task.sha1 {
             return Err(MdtError::ChecksumMismatch {
                 path: task.dest_path.display().to_string(),
                 expected: task.sha1.clone(),
                 actual,
+            });
+        }
+        if crate::safe_path::is_symlink(&task.dest_path) {
+            return Err(MdtError::UnsafeArchivePath {
+                entry: task.dest_path.display().to_string(),
+                reason: "destination is a symbolic link",
             });
         }
         crate::io::rename(&tmp, &task.dest_path).await?;
@@ -411,7 +393,7 @@ async fn download_from_url(
 
 /// The temporary sibling path used while a file is being downloaded and verified.
 fn temp_path(dest: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.mdt-download", dest.display()))
+    crate::io::temp_sibling(dest)
 }
 
 /// How many times to retry a failed download (after the initial attempt) before soft-failing it.
@@ -484,19 +466,35 @@ async fn download_single_file(
     failed: Arc<Mutex<Vec<FailedDownload>>>,
     reporter: &dyn ProgressReporter,
 ) -> Result<bool, MdtError> {
-    // 1. Pre-check: skip if the file already exists and its SHA-1 matches.
+    // 1. Pre-check: skip if the file already exists and its SHA-1 matches. A symlink at the
+    // destination (even one pointing at a matching file) is untrusted and removed rather than read.
     let mut need_download = true;
-    if task.dest_path.exists() {
-        let meta = crate::io::metadata(&task.dest_path).await?;
-        if meta.len() == task.size {
-            let hash = sha1_file(&task.dest_path).await?;
-            if hash == task.sha1 {
-                need_download = false;
-            }
-        }
-        if need_download {
+    match crate::io::symlink_metadata(&task.dest_path).await {
+        Ok(meta) if meta.file_type().is_symlink() => {
             crate::io::remove_file(&task.dest_path).await?;
         }
+        Ok(meta) if meta.is_file() => {
+            if meta.len() == task.size {
+                let hash = sha1_file(&task.dest_path).await?;
+                if hash == task.sha1 {
+                    need_download = false;
+                }
+            }
+            if need_download {
+                crate::io::remove_file(&task.dest_path).await?;
+            }
+        }
+        Ok(meta) if meta.is_dir() => {
+            return Err(MdtError::IoError(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("destination is a directory: {}", task.dest_path.display()),
+            )));
+        }
+        Ok(_) => {
+            crate::io::remove_file(&task.dest_path).await?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
 
     // 2. Download if necessary, retrying transient failures with exponential backoff.
@@ -525,18 +523,32 @@ async fn download_single_file(
     // 3. Extract natives if requested.
     #[cfg(not(feature = "minimal"))]
     if let Some(extract_dir) = task.extract_to {
+        if crate::safe_path::is_symlink(&extract_dir) {
+            return Err(MdtError::UnsafeArchivePath {
+                entry: extract_dir.display().to_string(),
+                reason: "extraction root is a symbolic link",
+            });
+        }
         let dest_path = task.dest_path.clone();
         crate::io::spawn_blocking(move || -> Result<(), MdtError> {
             let file = std::fs::File::open(&dest_path).map_err(|e| {
                 MdtError::IoError(e).context(format!("opening natives jar {}", dest_path.display()))
             })?;
             let mut archive = zip::ZipArchive::new(file)?;
+            if archive.len() > crate::safe_path::MAX_ARCHIVE_ENTRIES {
+                return Err(MdtError::UnsafeArchivePath {
+                    entry: "natives.jar".to_string(),
+                    reason: "archive contains too many entries",
+                });
+            }
+            let mut remaining_total = crate::safe_path::MAX_ARCHIVE_TOTAL_BYTES;
 
             for i in 0..archive.len() {
                 let mut entry = archive.by_index(i)?;
                 let name = entry.name()?.into_owned();
 
-                if entry.is_dir() || name.starts_with("META-INF/") {
+                if entry.is_dir() || name.starts_with("META-INF/") || name.starts_with("META-INF\\")
+                {
                     continue;
                 }
 
@@ -544,17 +556,29 @@ async fn download_single_file(
                 // Windows drive/ADS prefixes and NUL bytes before writing anything. The first
                 // unsafe entry aborts the extraction.
                 let out_path = crate::safe_path::validate_extract_path(&extract_dir, &name)?;
+                crate::safe_path::reject_symlink_ancestors(&extract_dir, &out_path)?;
                 if let Some(p) = out_path.parent() {
                     std::fs::create_dir_all(p)?;
                 }
-                // `File::create` follows links and would write through a planted symlink.
-                crate::safe_path::reject_symlink_destination(&out_path)?;
-
-                let mut out_file = std::fs::File::create(&out_path).map_err(|e| {
-                    io_error(e, format!("extracting native {}", out_path.display()))
-                })?;
-                std::io::copy(&mut entry, &mut out_file).map_err(|e| {
-                    io_error(e, format!("extracting native {}", out_path.display()))
+                // Never follow a symlink planted at the destination, and create the file exclusively.
+                let mut out_file =
+                    crate::safe_path::create_extract_file(&out_path).map_err(|e| match e {
+                        MdtError::IoError(io) => {
+                            io_error(io, format!("extracting native {}", out_path.display()))
+                        }
+                        other => other,
+                    })?;
+                crate::safe_path::copy_entry_limited(
+                    &mut entry,
+                    &mut out_file,
+                    &name,
+                    &mut remaining_total,
+                )
+                .map_err(|e| match e {
+                    MdtError::IoError(io) => {
+                        io_error(io, format!("extracting native {}", out_path.display()))
+                    }
+                    other => other,
                 })?;
             }
             Ok(())
@@ -573,17 +597,36 @@ fn maven_file_name(path: &str) -> &str {
 }
 
 /// Build download tasks from a parsed version JSON (client JAR, libraries, asset index).
+///
+/// Rule evaluation uses the detected host environment with all launcher features off. Use
+/// [`build_tasks_from_version_json_with_context`] to supply custom OS/feature values.
 pub fn build_tasks_from_version_json(
     version_json: &VersionJson,
     root_dir: &Path,
 ) -> Vec<DownloadTask> {
+    build_tasks_from_version_json_with_context(version_json, root_dir, &RuleContext::current())
+}
+
+/// Build download tasks from a parsed version JSON using an explicit rule context (OS, OS version
+/// and launcher feature flags).
+pub fn build_tasks_from_version_json_with_context(
+    version_json: &VersionJson,
+    root_dir: &Path,
+    context: &RuleContext,
+) -> Vec<DownloadTask> {
     let mut tasks = Vec::new();
+    // The version id becomes a directory name (`versions/<id>/<id>.jar`, `versions/<id>-natives`).
+    // It arrives in a remote JSON, so a crafted `../../x` must never be joined onto the root.
+    if !is_safe_path_component(&version_json.id) {
+        return tasks;
+    }
     let by = format!("Minecraft {}", version_json.id);
     let libraries_dir = root_dir.join("libraries");
 
     // A version JSON is remote input. Every task is admitted only when its SHA-1 is a real digest,
-    // its URL is http(s), and its Maven-relative path stays inside `libraries/` — otherwise the
-    // downloader would happily verify nothing and write wherever the manifest says.
+    // its URL is a public http(s) endpoint (not cloud metadata / localhost / LAN), and its
+    // Maven-relative path stays inside `libraries/` — otherwise the downloader would happily verify
+    // nothing, proxy SSRF requests or write wherever the manifest says.
     let push = |tasks: &mut Vec<DownloadTask>,
                 url: &str,
                 dest_path: PathBuf,
@@ -591,7 +634,7 @@ pub fn build_tasks_from_version_json(
                 size: u64,
                 label: Option<String>,
                 extract_to: Option<PathBuf>| {
-        if !is_sha1_hex(sha1) || !is_safe_http_url(url) {
+        if !is_sha1_hex(sha1) || !is_safe_manifest_url(url) {
             return;
         }
         tasks.push(DownloadTask {
@@ -628,10 +671,10 @@ pub fn build_tasks_from_version_json(
         .join("versions")
         .join(&version_json.id)
         .join(format!("{}-natives", version_json.id));
-    let os_name = std::env::consts::OS;
+    let os_name = context.os_name.as_str();
 
     for lib in &version_json.libraries {
-        if !evaluate_rules(&lib.rules) {
+        if !evaluate_rules_with_context(&lib.rules, context) {
             continue;
         }
 
@@ -728,8 +771,7 @@ pub fn build_tasks_from_asset_index(
 mod tests {
     #![cfg_attr(not(feature = "tokio"), allow(dead_code, unused_imports))]
     use super::{
-        download_from_candidates, download_from_url, evaluate_rules, execute_downloads,
-        fallback_urls, DownloadTask, OsRule, Rule,
+        download_from_candidates, download_from_url, execute_downloads, fallback_urls, DownloadTask,
     };
     #[cfg(feature = "tokio")]
     use crate::customize::HttpDownloader;
@@ -905,6 +947,29 @@ mod tests {
             "got {err:?}"
         );
         assert!(!dest.exists(), "corrupt file should be removed");
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn download_from_url_rejects_oversized_body() {
+        let server = MockServer::start().await;
+        let content = vec![b'x'; 1024];
+        Mock::given(method("GET"))
+            .and(path("/huge.jar"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(content.clone()))
+            .mount(&server)
+            .await;
+
+        let dest = unique_path("dl-oversized");
+        let mut task = test_task(&format!("{}/huge.jar", server.uri()), &dest, &content);
+        task.size = 16; // server sends far more than the manifest declared
+        let http = test_client();
+
+        let err = download_from_url(&task, &task.url, &http)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MdtError::InvalidManifest(_)), "got {err:?}");
+        assert!(!dest.exists(), "oversized download must not be installed");
     }
 
     // ===== download_from_candidates (fallback loop) =====
@@ -1346,74 +1411,5 @@ mod tests {
             b"native-bytes"
         );
         let _ = std::fs::remove_file(&dest);
-    }
-
-    // ===== evaluate_rules =====
-
-    #[test]
-    fn evaluate_rules_no_rules_means_download() {
-        assert!(evaluate_rules(&None));
-    }
-
-    #[test]
-    fn evaluate_rules_allow_without_os_or_features() {
-        let rules = Some(vec![Rule {
-            action: "allow".into(),
-            os: None,
-            features: None,
-        }]);
-        assert!(evaluate_rules(&rules));
-    }
-
-    #[test]
-    fn evaluate_rules_disallow_by_default() {
-        let rules = Some(vec![Rule {
-            action: "disallow".into(),
-            os: None,
-            features: None,
-        }]);
-        assert!(!evaluate_rules(&rules));
-    }
-
-    #[test]
-    fn evaluate_rules_unknown_os_name_never_matches() {
-        let rules = Some(vec![Rule {
-            action: "allow".into(),
-            os: Some(OsRule {
-                name: Some("solaris".into()),
-                arch: None,
-            }),
-            features: None,
-        }]);
-        assert!(!evaluate_rules(&rules));
-    }
-
-    #[test]
-    fn evaluate_rules_unresolved_features_block_match() {
-        let rules = Some(vec![Rule {
-            action: "allow".into(),
-            os: None,
-            features: Some(HashMap::new()),
-        }]);
-        assert!(!evaluate_rules(&rules));
-    }
-
-    #[test]
-    fn evaluate_rules_last_matching_rule_wins() {
-        let allow = Rule {
-            action: "allow".into(),
-            os: None,
-            features: None,
-        };
-        let disallow = Rule {
-            action: "disallow".into(),
-            os: None,
-            features: None,
-        };
-        assert!(!evaluate_rules(&Some(vec![
-            allow.clone(),
-            disallow.clone()
-        ])));
-        assert!(evaluate_rules(&Some(vec![disallow, allow])));
     }
 }

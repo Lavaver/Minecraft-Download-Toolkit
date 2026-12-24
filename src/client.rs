@@ -27,6 +27,7 @@ use crate::manifest::latest_stable_loader_version;
 use crate::manifest::{self, VersionEntry};
 use crate::mirror::Mirror;
 use crate::modloader::ModLoader;
+use crate::security::is_safe_path_component;
 use crate::urls::ManifestUrls;
 
 /// Default download concurrency.
@@ -147,16 +148,38 @@ impl MdtClient {
     /// * [`MdtError::VersionNotFound`] if `version` isn't in the manifest.
     /// * [`MdtError::NetworkError`] / [`MdtError::ChecksumMismatch`] on download failures.
     pub async fn install_vanilla(&self, version: &str) -> Result<VersionJson, MdtError> {
+        if !is_safe_path_component(version) {
+            return Err(MdtError::InvalidManifest(format!(
+                "unsafe Minecraft version id: {version:?}"
+            )));
+        }
         self.reporter
             .status(&format!("Updating {} index", self.mirror.label()));
         let (text, version_json) =
             manifest::fetch_version_json(self.downloader.as_ref(), &self.mirror, version).await?;
+        // The JSON comes from the version endpoint: its id becomes a directory name, so validate
+        // it and require it to agree with the id the caller requested.
+        if !is_safe_path_component(&version_json.id) {
+            return Err(MdtError::InvalidManifest(format!(
+                "unsafe version id in version JSON: {:?}",
+                version_json.id
+            )));
+        }
+        if version_json.id != version {
+            return Err(MdtError::InvalidManifest(format!(
+                "version JSON id {:?} does not match requested version {version:?}",
+                version_json.id
+            )));
+        }
         let urls = ManifestUrls::try_new(&self.mirror)?;
 
-        // Save the vanilla version JSON.
+        // Save the vanilla version JSON. Reject a symlinked `versions/` or version directory so the
+        // write cannot be redirected outside the .minecraft root.
         let vdir = self.root.join("versions").join(&version_json.id);
+        let json_path = vdir.join(format!("{}.json", version_json.id));
+        crate::safe_path::reject_symlink_ancestors(&self.root, &json_path)?;
         crate::io::create_dir_all(&vdir).await?;
-        crate::io::write(vdir.join(format!("{}.json", version_json.id)), &text).await?;
+        crate::io::write(&json_path, &text).await?;
 
         // Client JAR + libraries (+ asset index). Vanilla stays untouched.
         let tasks = downloader::build_tasks_from_version_json(&version_json, &self.root);
@@ -212,7 +235,17 @@ impl MdtClient {
         loader_version: &str,
         copy_vanilla: bool,
     ) -> Result<InstalledVersion, MdtError> {
+        if !is_safe_path_component(loader_version) {
+            return Err(MdtError::InvalidManifest(format!(
+                "unsafe loader version id: {loader_version:?}"
+            )));
+        }
         let mc_version = installer::read_vanilla_version_id(vanilla_dir).await?;
+        if !is_safe_path_component(&mc_version) {
+            return Err(MdtError::InvalidManifest(format!(
+                "unsafe Minecraft version id in version JSON: {mc_version:?}"
+            )));
+        }
         debug_line(
             self.reporter.as_ref(),
             &format!("install_modloader: resolved mc_version={mc_version}"),
@@ -239,6 +272,7 @@ impl MdtClient {
                     isolated_dir.display()
                 ),
             );
+            crate::safe_path::reject_symlink_ancestors(&self.root, &isolated_dir)?;
             installer::copy_dir_recursive_reported(
                 vanilla_dir,
                 &isolated_dir,
@@ -282,6 +316,16 @@ impl MdtClient {
         loader_version: &str,
         copy_vanilla: bool,
     ) -> Result<InstalledVersion, MdtError> {
+        if !is_safe_path_component(version) {
+            return Err(MdtError::InvalidManifest(format!(
+                "unsafe Minecraft version id: {version:?}"
+            )));
+        }
+        if !is_safe_path_component(loader_version) {
+            return Err(MdtError::InvalidManifest(format!(
+                "unsafe loader version id: {loader_version:?}"
+            )));
+        }
         debug_line(
             self.reporter.as_ref(),
             &format!("full_install: ensuring vanilla {version}"),
@@ -391,6 +435,18 @@ impl MdtClient {
                 ))
             })?
             .to_string();
+        if !is_safe_path_component(&mc_version) {
+            return Err(MdtError::InvalidManifest(format!(
+                "unsafe version directory name: {mc_version:?}"
+            )));
+        }
+        for provided in [fabric_version, quilt_version].into_iter().flatten() {
+            if !is_safe_path_component(provided) {
+                return Err(MdtError::InvalidManifest(format!(
+                    "unsafe loader version id: {provided:?}"
+                )));
+            }
+        }
 
         let state = dual_loader::detect_dual_loader_state(version_dir);
         let active = match state {
@@ -454,6 +510,11 @@ impl MdtClient {
         provided: Option<&str>,
     ) -> Result<String, MdtError> {
         if let Some(v) = provided {
+            if !is_safe_path_component(v) {
+                return Err(MdtError::InvalidManifest(format!(
+                    "unsafe loader version id: {v:?}"
+                )));
+            }
             return Ok(v.to_string());
         }
         let entries = match loader {
@@ -474,12 +535,18 @@ impl MdtClient {
                 )))
             }
         };
-        latest_stable_loader_version(&entries).ok_or_else(|| {
+        let resolved = latest_stable_loader_version(&entries).ok_or_else(|| {
             MdtError::LoaderInstallFailed(format!(
                 "no stable {} version found",
                 loader.display_name()
             ))
-        })
+        })?;
+        if !is_safe_path_component(&resolved) {
+            return Err(MdtError::InvalidManifest(format!(
+                "loader manifest returned an unsafe version id: {resolved:?}"
+            )));
+        }
+        Ok(resolved)
     }
 
     #[cfg(not(feature = "minimal"))]
@@ -491,11 +558,22 @@ impl MdtClient {
         loader: ModLoader,
         version: &str,
     ) -> Result<(), MdtError> {
+        if !is_safe_path_component(version) {
+            return Err(MdtError::InvalidManifest(format!(
+                "unsafe loader version id: {version:?}"
+            )));
+        }
         let installed = self
             .install_modloader(version_dir, loader, version, false)
             .await?;
+        if !is_safe_path_component(&installed.id) {
+            return Err(MdtError::InvalidManifest(format!(
+                "unsafe installed version id: {:?}",
+                installed.id
+            )));
+        }
         let canonical = version_dir.join(format!("{}.json", installed.id));
-        crate::io::copy(&installed.version_json, &canonical).await?;
+        crate::io::copy_replace_safe(&installed.version_json, &canonical).await?;
         Ok(())
     }
 
@@ -516,12 +594,17 @@ impl MdtClient {
         let Some(version) = dual_loader::loader_version_from_json(&active, loader) else {
             return Ok(());
         };
+        if !is_safe_path_component(&version) || !is_safe_path_component(mc_version) {
+            return Err(MdtError::InvalidManifest(format!(
+                "unsafe version id while preparing canonical loader JSON: {version:?}"
+            )));
+        }
         let canonical = version_dir.join(format!(
             "{mc_version}+{}{}.json",
             loader.display_name(),
             version
         ));
-        crate::io::copy(&active, &canonical).await?;
+        crate::io::copy_replace_safe(&active, &canonical).await?;
         Ok(())
     }
 

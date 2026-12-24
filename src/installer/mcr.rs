@@ -171,7 +171,19 @@ fn is_marker_file(name: &str) -> bool {
 /// `[Filename].pinned.remove` (removed). Execution is driven from the in-memory [`ScanResult`];
 /// these files exist so an interrupted revert can be inspected (and re-run safely).
 pub async fn write_markers(scan: &ScanResult, marker_dir: &Path) -> Result<(), MdtError> {
+    if crate::safe_path::is_symlink(marker_dir) {
+        return Err(MdtError::UnsafeArchivePath {
+            entry: marker_dir.display().to_string(),
+            reason: "marker directory is a symbolic link",
+        });
+    }
     crate::io::create_dir_all(marker_dir).await?;
+    if crate::safe_path::is_symlink(marker_dir) {
+        return Err(MdtError::UnsafeArchivePath {
+            entry: marker_dir.display().to_string(),
+            reason: "marker directory is a symbolic link",
+        });
+    }
     for m in &scan.modified {
         crate::io::write(marker_dir.join(format!("{}.pinned", m.sha1)), b"").await?;
     }
@@ -255,6 +267,21 @@ fn hash_worker(files: &[ManifestFile]) -> Result<ScanResult, MdtError> {
 
 /// Compute a file's SHA-1 synchronously, or `Ok(None)` if it does not exist.
 fn sha1_of_file(path: &Path) -> Result<Option<String>, MdtError> {
+    // Refuse to hash through a symlink: the scanner should only ever read regular files inside the
+    // instance, never follow a planted link to an arbitrary file.
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(MdtError::UnsafeArchivePath {
+                entry: path.display().to_string(),
+                reason: "symbolic link where a regular file was expected",
+            });
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(MdtError::IoError(e).context(format!("opening {}", path.display())));
+        }
+        Ok(_) => {}
+    }
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),

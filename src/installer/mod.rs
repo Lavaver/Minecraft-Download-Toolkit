@@ -49,6 +49,10 @@ use crate::mirror::Mirror;
 #[cfg(not(feature = "minimal"))]
 use crate::modloader::ModLoader;
 #[cfg(not(feature = "minimal"))]
+use crate::security::is_safe_path_component;
+#[cfg(not(feature = "minimal"))]
+use crate::security::is_safe_relative_path;
+#[cfg(not(feature = "minimal"))]
 use crate::urls::ManifestUrls;
 #[cfg(not(feature = "minimal"))]
 use crate::virtual_dir::VirtualDir;
@@ -125,6 +129,20 @@ pub async fn install_modloader(
     downloader: &dyn Downloader,
     req: InstallRequest,
 ) -> Result<InstalledVersion, MdtError> {
+    // Both identifiers become path components (version directory, JSON filename, cache directory)
+    // and URL segments. Validate before any filesystem work.
+    if !is_safe_path_component(&req.mc_version) {
+        return Err(MdtError::InvalidManifest(format!(
+            "unsafe Minecraft version id: {:?}",
+            req.mc_version
+        )));
+    }
+    if !is_safe_path_component(&req.loader_version) {
+        return Err(MdtError::InvalidManifest(format!(
+            "unsafe loader version id: {:?}",
+            req.loader_version
+        )));
+    }
     let reporter = req.reporter.clone();
     debug_line(
         reporter.as_ref(),
@@ -174,6 +192,42 @@ pub fn installer_version_id(mc_version: &str, loader: ModLoader, loader_version:
 }
 
 #[cfg(not(feature = "minimal"))]
+/// Sanitize a path component so it can never act as a path traversal component or Windows device.
+///
+/// Legitimate values (`net.fabricmc`, `1.20.1`, `1.20.1+Fabric0.20.0`) are returned unchanged;
+/// anything containing separators, colons, control characters or `.`/`..` is rewritten to a safe
+/// single component. Prefer validation (`is_safe_path_component`) at entry points; this is defence
+/// in depth for infallible public helpers.
+pub(crate) fn safe_component(value: &str) -> String {
+    if is_safe_path_component(value) {
+        return value.to_string();
+    }
+    let mut out: String = value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while out.ends_with([' ', '.']) {
+        out.pop();
+    }
+    if out.is_empty() || out == "." || out == ".." || out.starts_with('.') {
+        out = format!("_{out}");
+    }
+    out
+}
+
+/// Sanitize one Maven coordinate segment (see [`safe_component`]).
+#[cfg(not(feature = "minimal"))]
+fn sanitize_maven_part(part: &str) -> String {
+    safe_component(part)
+}
+
+#[cfg(not(feature = "minimal"))]
 /// Convert a Maven coordinate into a repository-relative path.
 ///
 /// `classifier` (optional) yields names such as `forge-1.20.1-47.2.0-installer.jar`.
@@ -184,9 +238,12 @@ pub fn maven_artifact_path(
     version: &str,
     classifier: Option<&str>,
 ) -> String {
+    let group = sanitize_maven_part(group);
+    let artifact = sanitize_maven_part(artifact);
+    let version = sanitize_maven_part(version);
     let group_path = group.replace('.', "/");
     let filename = match classifier {
-        Some(c) => format!("{artifact}-{version}-{c}.jar"),
+        Some(c) => format!("{}-{}-{}.jar", artifact, version, sanitize_maven_part(c)),
         None => format!("{artifact}-{version}.jar"),
     };
     format!("{group_path}/{artifact}/{version}/{filename}")
@@ -194,6 +251,10 @@ pub fn maven_artifact_path(
 
 #[cfg(not(feature = "minimal"))]
 /// Derive a Maven repository-relative path from a `group:artifact:version` coordinate.
+///
+/// Rejects coordinates whose components are empty, `.`/`..`, contain path separators, drive/ADS
+/// colons or control characters: library names arrive inside remote loader profiles and are joined
+/// onto `libraries/` and the global cache.
 pub fn library_path_from_name(name: &str) -> Result<String, MdtError> {
     let parts: Vec<&str> = name.split(':').collect();
     if parts.len() < 3 {
@@ -201,26 +262,59 @@ pub fn library_path_from_name(name: &str) -> Result<String, MdtError> {
             "invalid Maven coordinate: {name}"
         )));
     }
+    for part in &parts {
+        if !is_safe_path_component(part) {
+            return Err(MdtError::InvalidManifest(format!(
+                "unsafe Maven coordinate: {name:?}"
+            )));
+        }
+    }
     Ok(maven_artifact_path(parts[0], parts[1], parts[2], None))
 }
 
 #[cfg(not(feature = "minimal"))]
 /// Detect a local Java runtime, returning the path to its executable.
 pub async fn detect_java() -> Result<PathBuf, MdtError> {
-    // Fast path: JAVA_HOME.
+    let exe = if cfg!(windows) { "java.exe" } else { "java" };
+
+    // Fast path: JAVA_HOME, but only when it is an absolute path. A relative value (including
+    // `.`) would let a `java` executable in the current working directory be selected.
     if let Some(home) = std::env::var_os("JAVA_HOME") {
-        let p =
-            PathBuf::from(home)
-                .join("bin")
-                .join(if cfg!(windows) { "java.exe" } else { "java" });
-        if p.is_file() {
-            return Ok(p);
+        let home = PathBuf::from(home);
+        if home.is_absolute() {
+            let p = home.join("bin").join(exe);
+            if p.is_file() {
+                if let Ok(found) = probe_java(p).await {
+                    return Ok(found);
+                }
+            }
         }
     }
 
-    // Fall back to PATH (`java -version` is a blocking probe, so run it off the runtime).
-    let exe = if cfg!(windows) { "java.exe" } else { "java" };
-    let exe_name = exe.to_string();
+    // Resolve PATH ourselves and skip relative entries. Windows' CreateProcess searches the current
+    // directory before PATH when given a bare program name, so running `Command::new("java")`
+    // directly would execute a `java.exe` planted in the working directory.
+    let candidates: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| {
+            std::env::split_paths(&path)
+                .filter(|dir| dir.is_absolute() && !dir.as_os_str().is_empty())
+                .map(|dir| dir.join(exe))
+                .filter(|candidate| candidate.is_file())
+                .collect()
+        })
+        .unwrap_or_default();
+    for candidate in candidates {
+        if let Ok(found) = probe_java(candidate).await {
+            return Ok(found);
+        }
+    }
+    Err(MdtError::JavaNotFound)
+}
+
+/// Run `java -version` (a blocking probe, so off the runtime) to confirm `candidate` is runnable.
+#[cfg(not(feature = "minimal"))]
+async fn probe_java(candidate: PathBuf) -> Result<PathBuf, MdtError> {
+    let exe_name = candidate.clone();
     let found = crate::io::spawn_blocking(move || {
         std::process::Command::new(&exe_name)
             .arg("-version")
@@ -228,9 +322,8 @@ pub async fn detect_java() -> Result<PathBuf, MdtError> {
             .is_ok()
     })
     .await?;
-
     if found {
-        Ok(PathBuf::from(exe))
+        Ok(candidate)
     } else {
         Err(MdtError::JavaNotFound)
     }
@@ -403,12 +496,20 @@ pub(crate) async fn download_artifact_verified_reported(
     rel_path: &str,
     reporter: &dyn ProgressReporter,
 ) -> Result<(), MdtError> {
+    // `rel_path` is joined onto the cache directory, so reject any absolute or traversing value.
+    if !is_safe_relative_path(rel_path) {
+        return Err(MdtError::InvalidManifest(format!(
+            "unsafe artifact relative path: {rel_path:?}"
+        )));
+    }
+    if let Some(cache_dir) = cache_dir {
+        crate::safe_path::reject_symlink_ancestors(cache_dir, &cache_dir.join(rel_path))?;
+    }
     // Fast path: a `dest` that matches the persisted cache checksum needs no cache lookup, no
     // network and no copy. Without a sidecar there is nothing to verify against, so we fall
     // through instead of trusting a bare `exists()`.
     if let Some(cache_dir) = cache_dir {
-        let cached_checksum =
-            PathBuf::from(format!("{}.checksum", cache_dir.join(rel_path).display()));
+        let cached_checksum = crate::io::with_suffix(&cache_dir.join(rel_path), ".checksum");
         if read_checksum_sidecar(&cached_checksum)
             .is_some_and(|expected| file_matches(dest, Some(&expected)))
         {
@@ -423,7 +524,7 @@ pub(crate) async fn download_artifact_verified_reported(
     match cache_dir {
         Some(cache_dir) => {
             let cached = cache_dir.join(rel_path);
-            let cached_checksum = PathBuf::from(format!("{}.checksum", cached.display()));
+            let cached_checksum = crate::io::with_suffix(&cached, ".checksum");
 
             // Reuse a verified cache entry (offline: hash is read from the local sidecar).
             if file_matches(&cached, read_checksum_sidecar(&cached_checksum).as_deref()) {
@@ -533,15 +634,27 @@ async fn download_verified(
     urls: &ManifestUrls,
     reporter: &dyn ProgressReporter,
 ) -> Result<(), MdtError> {
-    let tmp = PathBuf::from(format!("{}.mdt-download", dest.display()));
+    let tmp = crate::io::temp_sibling(dest);
     let result = async {
         download_maven_fallback_reported(downloader, url, &tmp, mirror, urls, reporter).await?;
+        if crate::safe_path::is_symlink(&tmp) {
+            return Err(MdtError::UnsafeArchivePath {
+                entry: tmp.display().to_string(),
+                reason: "download destination is a symbolic link",
+            });
+        }
         let actual = compute_hash_for(&tmp, ChecksumAlgo::from_hash(expected));
         if actual.as_deref() != Some(expected) {
             return Err(MdtError::ChecksumMismatch {
                 path: dest.display().to_string(),
                 expected: expected.to_string(),
                 actual: actual.unwrap_or_else(|| "<unreadable>".to_string()),
+            });
+        }
+        if crate::safe_path::is_symlink(dest) {
+            return Err(MdtError::UnsafeArchivePath {
+                entry: dest.display().to_string(),
+                reason: "destination is a symbolic link",
             });
         }
         crate::io::rename(&tmp, dest).await?;
@@ -601,6 +714,11 @@ fn file_matches(path: &Path, expected: Option<&str>) -> bool {
 #[cfg(not(feature = "minimal"))]
 /// Read a `.checksum` sidecar into a normalized hash, or `None` if absent/invalid.
 fn read_checksum_sidecar(path: &Path) -> Option<String> {
+    // A sidecar is a tiny text file; never follow a symlink or read an unbounded file.
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 1024 {
+        return None;
+    }
     let text = std::fs::read_to_string(path).ok()?;
     let hash = text.trim();
     if ChecksumAlgo::from_hash(hash).is_some() {
@@ -619,6 +737,11 @@ fn is_hex(s: &str) -> bool {
 #[cfg(not(feature = "minimal"))]
 /// Compute a file's digest with the given algorithm, or `None` on any I/O error.
 fn compute_file_hash<D: Digest>(path: &Path) -> Option<String> {
+    // Refuse to hash through a symlink; callers may later trust what was hashed.
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
     let mut file = std::fs::File::open(path).ok()?;
     let mut hasher = D::new();
     let mut buf = [0u8; 8192];
@@ -643,27 +766,45 @@ pub async fn unzip_jar(src: &Path, dest: &Path) -> Result<(), MdtError> {
     let src = src.to_path_buf();
     let dest = dest.to_path_buf();
     crate::io::spawn_blocking(move || -> Result<(), MdtError> {
+        if crate::safe_path::is_symlink(&dest) {
+            return Err(MdtError::UnsafeArchivePath {
+                entry: dest.display().to_string(),
+                reason: "extraction root is a symbolic link",
+            });
+        }
         std::fs::create_dir_all(&dest)?;
         let file = std::fs::File::open(&src)?;
         let mut archive = zip::ZipArchive::new(file)?;
+        if archive.len() > crate::safe_path::MAX_ARCHIVE_ENTRIES {
+            return Err(MdtError::UnsafeArchivePath {
+                entry: src.display().to_string(),
+                reason: "archive contains too many entries",
+            });
+        }
+        let mut remaining_total = crate::safe_path::MAX_ARCHIVE_TOTAL_BYTES;
 
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i)?;
             let name = entry.name()?.into_owned();
-            if entry.is_dir() || name.starts_with("META-INF/") {
+            if entry.is_dir() || name.starts_with("META-INF/") || name.starts_with("META-INF\\") {
                 continue;
             }
             // Reject absolute paths, `..` components, Windows drive prefixes, NTFS alternate data
-            // streams and NUL bytes before anything touches the filesystem.
+            // streams, control characters and NUL bytes before anything touches the filesystem.
             let out_path = crate::safe_path::validate_extract_path(&dest, &name)?;
+            crate::safe_path::reject_symlink_ancestors(&dest, &out_path)?;
             if let Some(parent) = out_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            // `File::create` follows links, so a symlink planted at the destination would redirect
-            // this write onto a file of the attacker's choosing.
-            crate::safe_path::reject_symlink_destination(&out_path)?;
-            let mut out_file = std::fs::File::create(&out_path)?;
-            std::io::copy(&mut entry, &mut out_file)?;
+            // Open exclusively without following links: a symlink planted at the destination must
+            // not redirect this write onto a file of the attacker's choosing.
+            let mut out_file = crate::safe_path::create_extract_file(&out_path)?;
+            crate::safe_path::copy_entry_limited(
+                &mut entry,
+                &mut out_file,
+                &name,
+                &mut remaining_total,
+            )?;
         }
         Ok(())
     })
@@ -702,7 +843,24 @@ pub(crate) async fn copy_dir_recursive_reported(
 
 #[cfg(not(feature = "minimal"))]
 fn copy_dir_sync(src: &Path, dest: &Path) -> Result<(), MdtError> {
-    std::fs::create_dir_all(dest)?;
+    // Never descend into (and write through) a symlink planted at the destination directory.
+    match std::fs::symlink_metadata(dest) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(MdtError::UnsafeArchivePath {
+                entry: dest.display().to_string(),
+                reason: "destination directory is a symbolic link",
+            });
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(MdtError::UnsafeArchivePath {
+                entry: dest.display().to_string(),
+                reason: "destination is not a directory",
+            });
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(dest)?,
+        Err(e) => return Err(e.into()),
+    }
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let from = entry.path();
@@ -751,8 +909,19 @@ fn copy_dir_sync(src: &Path, dest: &Path) -> Result<(), MdtError> {
 #[cfg(not(feature = "minimal"))]
 /// Ensure a directory exists and is empty (used for temporary directories).
 pub async fn ensure_empty_dir(path: &Path) -> Result<(), MdtError> {
-    if path.exists() {
-        crate::io::remove_dir_all(path).await?;
+    // `path.exists()` follows a dangling symlink as false and `remove_dir_all` on a directory link
+    // could touch the wrong tree. Inspect the entry itself first.
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(MdtError::UnsafeArchivePath {
+                entry: path.display().to_string(),
+                reason: "temporary directory is a symbolic link",
+            });
+        }
+        Ok(meta) if meta.is_dir() => crate::io::remove_dir_all(path).await?,
+        Ok(_) => crate::io::remove_file(path).await?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     crate::io::create_dir_all(path).await?;
     Ok(())
@@ -762,7 +931,7 @@ pub async fn ensure_empty_dir(path: &Path) -> Result<(), MdtError> {
 /// The version directory: `.minecraft/versions/<id>`.
 #[must_use]
 pub fn version_dir(root: &Path, id: &str) -> PathBuf {
-    root.join("versions").join(id)
+    root.join("versions").join(safe_component(id))
 }
 
 #[cfg(not(feature = "minimal"))]
@@ -797,14 +966,19 @@ pub async fn relocate_method_a(
     let json_name = format!("{src_id}.json");
     let jar_name = format!("{src_id}.jar");
 
+    if !is_safe_path_component(src_id) {
+        return Err(MdtError::InvalidManifest(format!(
+            "unsafe version id: {src_id:?}"
+        )));
+    }
     crate::io::create_dir_all(target_dir).await?;
     let dst_json = target_dir.join(&json_name);
-    crate::io::copy(src_dir.join(&json_name), &dst_json).await?;
+    crate::io::copy_replace_safe(src_dir.join(&json_name), &dst_json).await?;
 
     let src_jar = src_dir.join(&jar_name);
     let jar = if src_jar.exists() {
         let dst_jar = target_dir.join(&jar_name);
-        crate::io::copy(&src_jar, &dst_jar).await?;
+        crate::io::copy_replace_safe(&src_jar, &dst_jar).await?;
         Some(dst_jar)
     } else {
         None
@@ -834,6 +1008,12 @@ pub(crate) fn version_json_path(dir: &Path) -> Result<PathBuf, MdtError> {
 /// Fails fast with [`MdtError::InvalidManifest`] if the JSON is missing or malformed.
 pub(crate) async fn read_vanilla_version_id(dir: &Path) -> Result<String, MdtError> {
     let path = version_json_path(dir)?;
+    if crate::safe_path::is_symlink(&path) {
+        return Err(MdtError::InvalidManifest(format!(
+            "refusing to read version JSON through a symbolic link: {}",
+            path.display()
+        )));
+    }
     let text = crate::io::read_to_string(&path).await.map_err(|e| {
         MdtError::InvalidManifest(format!(
             "cannot read version JSON at {}: {e}",
@@ -884,6 +1064,29 @@ mod tests {
             "a".to_string(),
         ];
         assert_eq!(dedup_urls(&urls), vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[cfg(not(feature = "minimal"))]
+    #[test]
+    fn library_path_from_name_rejects_traversal_and_sanitizes_helpers() {
+        for bad in [
+            "a:..:1",
+            "a:b:../../etc",
+            "../x:b:1",
+            "a:b:c\\d",
+            ":a:1",
+            "a::1",
+        ] {
+            assert!(
+                library_path_from_name(bad).is_err(),
+                "should reject {bad:?}"
+            );
+        }
+        let rel = maven_artifact_path("..", "..", "..", None);
+        assert!(!rel.contains(".."), "helper escaped: {rel}");
+        assert!(!rel.starts_with('/'));
+        let rel = maven_artifact_path("net.fabricmc", "fabric-loader", "0.15.11", Some(".."));
+        assert!(!rel.contains(".."), "classifier escaped: {rel}");
     }
 
     #[cfg(not(feature = "minimal"))]
@@ -1112,5 +1315,27 @@ mod tests {
             "got {err:?}"
         );
         assert_eq!(std::fs::read(&victim).unwrap(), b"secret");
+    }
+
+    #[cfg(all(feature = "tokio", not(feature = "minimal")))]
+    #[tokio::test]
+    async fn unzip_jar_rejects_symlinked_parent_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let jar = dir.path().join("evil.jar");
+        let dest = dir.path().join("unpack");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        write_zip(&jar, &[("sub/evil.txt", b"pwned")]);
+        if !crate::test_support::try_symlink_dir(&outside, &dest.join("sub")) {
+            return;
+        }
+
+        let err = unzip_jar(&jar, &dest).await.unwrap_err();
+        assert!(
+            matches!(err, MdtError::UnsafeArchivePath { .. }),
+            "got {err:?}"
+        );
+        assert!(!outside.join("evil.txt").exists());
     }
 }

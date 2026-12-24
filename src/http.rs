@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use crate::error::MdtError;
+use crate::security::{is_safe_http_url, is_safe_manifest_url, redact_credentials};
 
 /// A Chrome-like `User-Agent`, used to avoid being blocked by mirror CDNs and WAFs that
 /// reject requesters without a browser UA.
@@ -31,9 +32,28 @@ pub fn build_client(
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(20)
         .connect_timeout(connect_timeout)
-        .read_timeout(read_timeout);
+        .read_timeout(read_timeout)
+        // Every redirect is re-validated as a public http(s) URL. The initial request URL is
+        // checked at the call site; without this a public mirror could bounce the client to
+        // 127.0.0.1 or the cloud metadata service (SSRF via redirect).
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many redirects");
+            }
+            if is_safe_manifest_url(attempt.url().as_str()) {
+                attempt.follow()
+            } else {
+                attempt.error("redirect to an unsafe or internal URL was blocked")
+            }
+        }));
 
     if let Some(proxy) = proxy {
+        if !is_safe_http_url(proxy) {
+            return Err(MdtError::InvalidManifest(format!(
+                "invalid proxy URL: {:?}",
+                redact_credentials(proxy)
+            )));
+        }
         builder = builder.proxy(reqwest::Proxy::all(proxy)?);
     }
 

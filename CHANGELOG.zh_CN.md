@@ -1,5 +1,59 @@
 # 更新日志
 
+## [0.8.0] | 功能更新
+
+> [!IMPORTANT]
+> 对直接匹配错误载荷类型或使用 `OsRule` 结构体字面量的代码存在破坏性变更：
+> `MdtError::NetworkError` / `UreqError` 现在携带已脱敏的 `String`，不再携带原始传输错误；
+> `OsRule` 新增 `version` / `version_range` 字段（类型已迁至新的 `rules` 模块并从 `downloader`
+> 重新导出）。其余改动均为增量式或缺陷修复。
+
+### 完整的 Mojang `rules` 求值
+
+- **新增 `mdt::rules` 模块**：原先位于 `downloader.rs` 的纯 OS 版 `evaluate_rules` 已迁出至
+  `src/rules.rs`，并实现完整的 Mojang 清单规则系统（旧的 `mdt::downloader::{Rule, OsRule,
+  evaluate_rules}` 路径继续通过重导出可用，同时也在 crate 根导出）。
+- **完整条件支持**：支持 `action`（`allow` / `disallow`）、`os.name`（`windows` / `osx` /
+  `linux`）、`os.arch`（`x86`、`x86_64`、`arm64` 及别名和其他精确架构名）、`os.version`（通过
+  新增 `regex` 依赖进行正则匹配）、`os.versionRange`（`[min, max)` 左闭右开区间，数字分段比较）
+  以及 `features`（启动器布尔开关；未声明的开关默认 `false`；空映射恒为真）。
+- **顺序覆盖语义**：缺少 `rules` 默认允许，存在空列表默认拒绝；按顺序遍历，匹配的规则覆盖当前
+  结果，最后一条匹配规则生效；未知 `action` 忽略；所有给出的条件都必须满足（AND）。
+- **可注入的 `RuleContext`**：提供 `RuleContext::new` / `current()` 以及 `with_os_name`、
+  `with_os_arch`、`with_os_version`、`with_feature`、`with_features`。`current()` 会自动检测宿主
+  OS/架构并尽力探测 OS 版本（Windows 解析 `ver`，macOS 调用 `sw_vers`，Linux 读取
+  `/etc/os-release` / 内核版本），支持 `MDT_OS_VERSION` 覆盖。
+- **新增求值 API**：`evaluate_rules`、`evaluate_rules_with_context`、`evaluate_rules_for`、
+  `evaluate_rules_with_features`、`Rule::matches`、`Rule::action_effect`；
+  `build_tasks_from_version_json_with_context` 支持调用方传入自定义 OS/features 上下文
+  （natives 分类器也会按上下文 OS 选择）。
+- **测试**：新增单元与集成测试，覆盖默认/空策略、顺序覆盖、OS 名称与架构、版本正则、版本区间、
+  features 组合、JSON 反序列化、未知动作、数字版本比较及上下文驱动的任务过滤。
+
+### 安全加固
+
+- **SSRF 加固**：远程元数据中的 URL（`version.json` 的客户端/库/资源索引、版本清单条目、加载器
+  profile）统一走公网主机策略，拒绝回环、内网、链路本地、CGNAT、云元数据、组播、IPv6 映射形式、
+  旧式数字 IPv4 写法、本地域名、单标签主机、空白/控制字符及反斜杠 authority 混淆。`reqwest` 与
+  `ureq` 的每一跳重定向都会重新校验（后者改为手动跟随重定向）；运行时 provider 的端点与重写
+  目标必须是 http(s) URL。
+- **路径遍历与软链接防御**：版本/加载器 ID、版本目录名、Maven 坐标、资源索引 ID、注册表/缓存键
+  与相对产物路径均进行校验或消毒；解压与拷贝拒绝符号链接根目录、符号链接祖先目录和被预置的
+  目标链接。新增原子安全写入（临时文件 + `create_new` + rename）与安全覆盖拷贝，替换 JSON、标记
+  文件、缓存、双加载器及安装器路径上的裸 `write`/`copy`；读取路径拒绝跟随软链接的版本 JSON、
+  资源索引、缓存条目、校验和 sidecar 及被哈希文件。
+- **压缩包与资源耗尽限制**：ZIP/JAR 解压限制条目数、单条目大小与总解压大小（Zip Bomb 防御），
+  元数据抓取限制 16 MiB，下载流按清单声明的字节数实时限流；总字节统计使用饱和运算。
+- **凭证脱敏扩展**：网络错误（`NetworkError` / `UreqError`）、错误上下文、运行时 provider TOML
+  解析错误、清单/profile/资源 URL 错误以及调试输出都会对 URL userinfo 脱敏；`FailedDownload`
+  继续脱敏。
+- **传输/缓存/进程加固**：`FsRegistryCache` 拒绝非 SHA-1 键和软链接条目；运行时 provider 配置
+  拒绝软链接、非普通文件与超大文件；Java 检测仅接受绝对 `JAVA_HOME` / `PATH` 条目并逐个探测
+  候选可执行文件，避免当前目录的 `java.exe` 劫持；运行时 provider 配置解析错误不再暴露原始文件
+  内容。
+- **测试**：补充了 SSRF URL 形状、遍历标识符、Maven 坐标加固、软链接目标与祖先目录、解压限制、
+  缓存键、凭证脱敏、运行时 provider 校验与限流下载等安全测试。
+
 ## [0.7.0] | 安全加固与可观测性重构
 
 > [!IMPORTANT]
